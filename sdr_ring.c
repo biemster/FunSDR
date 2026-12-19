@@ -55,18 +55,18 @@ int sdr_ring_start(uint32_t rate_hz)
 
     /* Hand the bank to the dump engine (same recipe as snapshots: sdr_rx.c
      * sdr_dump_arm, with the ring lane set instead of the snapshot one). */
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_DUMP_LANE_REG) = SDR_RING_LANE_IQ;
-    ring_owner_saved = FUN_REG(SDR_SRAM_OWNER_REG);
-    FUN_REG(SDR_SRAM_OWNER_REG) =
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_DUMP_LANE_REG = SDR_RING_LANE_IQ;
+    ring_owner_saved = SDR_SRAM_OWNER_REG;
+    SDR_SRAM_OWNER_REG =
         (ring_owner_saved & ~SDR_SRAM_OWNER_M) | SDR_SRAM_OWNER_BANK;
 
     /* ESPARGOS ring start: ctrl (circular | rate | run), no trigger pulse,
      * no count field — the ring size is implicit (16384 words). */
-    FUN_REG(SDR_DUMP_CTRL_REG) =
+    SDR_DUMP_CTRL_REG =
         SDR_RING_CTRL_MODE | rb | SDR_DUMP_CTRL_RUN;
 
-    ring_last_wi = FUN_REG(SDR_RING_WRITE_INDEX_REG) & SDR_RING_IDX_MASK;
+    ring_last_wi = SDR_RING_WRITE_INDEX_REG & SDR_RING_IDX_MASK;
     ring_active = true;
     SDR_LOGI("ring started at %u Hz\n", (unsigned)rate_hz);
     return FUNSDR_OK;
@@ -78,7 +78,7 @@ int sdr_ring_read(int16_t *i, int16_t *q, uint32_t max, uint32_t *got)
     if (i == NULL || q == NULL || got == NULL || max == 0u)
         return FUNSDR_EINVAL;
 
-    const uint32_t wi = FUN_REG(SDR_RING_WRITE_INDEX_REG) & SDR_RING_IDX_MASK;
+    const uint32_t wi = SDR_RING_WRITE_INDEX_REG & SDR_RING_IDX_MASK;
     uint32_t avail = (wi - ring_last_wi) & SDR_RING_IDX_MASK;
     if (avail > max) avail = max;
 
@@ -97,8 +97,8 @@ int sdr_ring_read(int16_t *i, int16_t *q, uint32_t max, uint32_t *got)
 int sdr_ring_stop(void)
 {
     if (!ring_active) return FUNSDR_ENODEV;
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = ring_owner_saved;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_SRAM_OWNER_REG = ring_owner_saved;
     ring_active = false;
     SDR_LOGI("ring stopped\n");
     return FUNSDR_OK;
@@ -116,28 +116,28 @@ int sdr_snapshot_bank(uint32_t n)
 
     /* Same sequence as sdr_capture() in sdr_rx.c, minus the unpack. */
     ROM_ENTER_CRITICAL_PHY();
-    uint32_t saved = FUN_REG(SDR_SRAM_OWNER_REG);
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_DUMP_LANE_REG) = SDR_DUMP_LANE_IQ;
-    FUN_REG(SDR_SRAM_OWNER_REG) =
+    uint32_t saved = SDR_SRAM_OWNER_REG;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_DUMP_LANE_REG = SDR_DUMP_LANE_IQ;
+    SDR_SRAM_OWNER_REG =
         (saved & ~SDR_SRAM_OWNER_M) | SDR_SRAM_OWNER_BANK;
 
     uint32_t ctrl = SDR_DUMP_CTRL_RUN | SDR_DUMP_CTRL_16MSPS |
                     (n & SDR_DUMP_CTRL_COUNT_M);
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl;
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl | SDR_DUMP_CTRL_TRIGGER;
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl;
+    SDR_DUMP_CTRL_REG = ctrl;
+    SDR_DUMP_CTRL_REG = ctrl | SDR_DUMP_CTRL_TRIGGER;
+    SDR_DUMP_CTRL_REG = ctrl;
 
     uint32_t start = fun_cycle_count();
     bool done;
     do {
-        done = (FUN_REG(SDR_DUMP_CTRL_REG) & SDR_DUMP_CTRL_DONE) != 0u;
+        done = (SDR_DUMP_CTRL_REG & SDR_DUMP_CTRL_DONE) != 0u;
     } while (!done &&
              (uint32_t)(fun_cycle_count() - start) <
                  SDR_DUMP_TIMEOUT_US * sdr_cycles_per_us());
 
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = saved;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_SRAM_OWNER_REG = saved;
     ROM_EXIT_CRITICAL_PHY();
 
     if (!done) {
@@ -229,24 +229,24 @@ int sdr_tx_fire16(uint32_t words)
                     (words & SDR_DUMP_CTRL_COUNT_M);
 
     ROM_ENTER_CRITICAL_PHY();
-    FUN_REG(SDR_DAC_TRIG_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = (sdr_dac_saved_owner & ~SDR_SRAM_OWNER_M) |
+    SDR_DAC_TRIG_REG = 0u;
+    SDR_SRAM_OWNER_REG = (sdr_dac_saved_owner & ~SDR_SRAM_OWNER_M) |
                                   SDR_SRAM_OWNER_BANK;
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl;                        /* arm */
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl | SDR_DUMP_CTRL_TRIGGER; /* trigger... */
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl;                          /* ...pulse */
+    SDR_DAC_TRIG_REG = ctrl;                        /* arm */
+    SDR_DAC_TRIG_REG = ctrl | SDR_DUMP_CTRL_TRIGGER; /* trigger... */
+    SDR_DAC_TRIG_REG = ctrl;                          /* ...pulse */
 
     uint32_t start = fun_cycle_count();
     bool done;
     do {
-        done = (FUN_REG(SDR_DAC_TRIG_REG) & SDR_DUMP_CTRL_DONE) != 0u;
+        done = (SDR_DAC_TRIG_REG & SDR_DUMP_CTRL_DONE) != 0u;
     } while (!done &&
              (uint32_t)(fun_cycle_count() - start) <
                  SDR_DUMP_TIMEOUT_US * sdr_cycles_per_us());
 
-    FUN_REG(SDR_DAC_TRIG_REG) = 0u;
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = sdr_dac_saved_owner;
+    SDR_DAC_TRIG_REG = 0u;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_SRAM_OWNER_REG = sdr_dac_saved_owner;
     ROM_EXIT_CRITICAL_PHY();
 
     if (done) sdr_stat_tx_bursts++;

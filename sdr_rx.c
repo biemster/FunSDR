@@ -30,7 +30,7 @@ int32_t sdr_gain_latched = -1; /* gain index of the last capture's last word */
 #if FUNSDR_SDR_RX_GAIN_FORCE
 static uint32_t sdr_gain_max(void)
 {
-    uint32_t max = (FUN_REG(SDR_AGC_FORCE_REG) & SDR_AGC_GAIN_MAX_M) >> 8u;
+    uint32_t max = (SDR_AGC_FORCE_REG & SDR_AGC_GAIN_MAX_M) >> 8u;
     return (max <= (uint32_t)SDR_AGC_GAIN_MAX_VALID) ? max : 0u;
 }
 
@@ -55,7 +55,7 @@ static bool sdr_gain_force_apply(uint32_t index)
     fn(1u, index);          /* repeat: the force crosses clock domains; one
                              * back-to-back pair is not always a clean pulse
                              * (ESPARGOS rx_gain_force.h) */
-    uint32_t reg = FUN_REG(SDR_AGC_FORCE_REG);
+    uint32_t reg = SDR_AGC_FORCE_REG;
     return ((reg & SDR_AGC_FORCE_FLAG) != 0u) &&
            (((reg & SDR_AGC_FORCE_INDEX_M) >> 24u) == index);
 }
@@ -120,7 +120,16 @@ void sdr_rx_front_end(bool retune, uint32_t settle_us)
      * equivalent; FunSDR never enables the tone generator (sdr_tx_tone is
      * FUNSDR_ENODEV), so there is nothing to stop — documented omission. */
     if (retune) sdr_tune();
+#if FUNSDR_RX_FE_TXON
     sdr_fe_txon(0u); /* force_txon_mode(0,0,0): front end back from force-TX */
+#else
+    /* Bench round 2: the FE-block RMW at 0x60006000 faults while the radio
+     * is only partially brought up (unclocked FE bus returns garbage;
+     * LoadProhibited in sdr_fe_txon). Power-on default is already
+     * not-force-TX, so the RX path skips the clear (sdr.h knob). The TX
+     * path still sets the bit when bursts are needed — revisit both once
+     * the PHY bring-up is complete. */
+#endif
     ROM_PBUS_WORKMODE();
     sdr_xpd_tx_off();
     sdr_xpd_rx_on(1u);
@@ -152,17 +161,17 @@ void sdr_rx_resume(void)
  * SRAM owner value to restore (NoModem esp_sdr_dump_arm + receiver.c). */
 static uint32_t sdr_dump_arm(void)
 {
-    uint32_t saved = FUN_REG(SDR_SRAM_OWNER_REG);
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_DUMP_LANE_REG) = SDR_DUMP_LANE_IQ;
-    FUN_REG(SDR_SRAM_OWNER_REG) = (saved & ~SDR_SRAM_OWNER_M) | SDR_SRAM_OWNER_BANK;
+    uint32_t saved = SDR_SRAM_OWNER_REG;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_DUMP_LANE_REG = SDR_DUMP_LANE_IQ;
+    SDR_SRAM_OWNER_REG = (saved & ~SDR_SRAM_OWNER_M) | SDR_SRAM_OWNER_BANK;
     return saved;
 }
 
 static void sdr_dump_disarm(uint32_t saved)
 {
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = saved;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_SRAM_OWNER_REG = saved;
 }
 
 /* ---- Snapshot capture ----------------------------------------------------------- */
@@ -192,14 +201,14 @@ int sdr_capture(int16_t *i, int16_t *q, uint32_t n)
 
     uint32_t ctrl = SDR_DUMP_CTRL_RUN | SDR_DUMP_CTRL_16MSPS |
                     (n & SDR_DUMP_CTRL_COUNT_M);
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl;
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl | SDR_DUMP_CTRL_TRIGGER; /* pulse */
-    FUN_REG(SDR_DUMP_CTRL_REG) = ctrl;
+    SDR_DUMP_CTRL_REG = ctrl;
+    SDR_DUMP_CTRL_REG = ctrl | SDR_DUMP_CTRL_TRIGGER; /* pulse */
+    SDR_DUMP_CTRL_REG = ctrl;
 
     uint32_t start = fun_cycle_count();
     bool done;
     do {
-        done = (FUN_REG(SDR_DUMP_CTRL_REG) & SDR_DUMP_CTRL_DONE) != 0u;
+        done = (SDR_DUMP_CTRL_REG & SDR_DUMP_CTRL_DONE) != 0u;
     } while (!done &&
              (uint32_t)(fun_cycle_count() - start) <
                  SDR_DUMP_TIMEOUT_US * sdr_cycles_per_us());

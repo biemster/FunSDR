@@ -32,15 +32,47 @@ CHIP ?= esp32s3
 # from (so `make -f FunSDR/Makefile build` works from anywhere).
 PROJECT ?= $(MAKEFILE_DIR)
 
-# Project defines consumed by funsdr.h / sdr_*.c / lte_scan.c
+# Project defines consumed by funsdr.h / sdr_*.c / lte_scan.c.
 # LTE_SCAN_CAP_SAMPLES=1920: the 1.92 MS/s resampled capture window the LTE
 # PSS/SSS DSP expects (16000-word 16 MS/s snapshot x 3/25; lte_scan.c).
-DEFINES += FUN_CONSOLE_USB=1 SDR_BANK_ADDR=0x3fcd0000 LTE_SCAN_CAP_SAMPLES=1920
+#
+# IMPORTANT: a command-line `make build DEFINES="..."` REPLACES a plain
+# makefile assignment — passing only new flags would silently drop the base
+# ones below. `override` merges them instead, so this always works:
+#   make build DEFINES="FUNSDR_SDR_UNVERIFIED_ROM=0 FUNSDR_ROM_I2CMST_INIT=1"
+FUNSDR_BASE_DEFINES := FUN_CONSOLE_USB=1 SDR_BANK_ADDR=0x3fcd0000 LTE_SCAN_CAP_SAMPLES=1920
+override DEFINES := $(FUNSDR_BASE_DEFINES) $(DEFINES)
 
 # One-time toolchain install (pinned GCC from ESP32fun tools/toolchains.json).
 .PHONY: setup
 setup:
 	"$(or $(PYTHON),python3)" "$(ESP32FUN)/tools/setup.py" --chip $(CHIP)
+
+# Flash the ALREADY-BUILT image without rebuilding. ESP32fun's `flash` always
+# rebuilds first (esp32fun.py design), and command-line DEFINES do not persist
+# between make invocations — so for bench iteration put defines in the
+# DEFINES line above, then:
+#     make build                       (always a full recompile — esp32fun.py
+#                                       has no incremental cache, so the
+#                                       image always matches the DEFINES line)
+#     make flash-only PORT=...         (reflash the current image, no rebuild)
+#     make monitor  PORT=...
+# WARNING: `flash-only` flashes whatever build/ holds — after editing the
+# DEFINES line you MUST run `make build` first, or you reflash the previous
+# image. The firmware's boot banner prints its compiled-in config (`cfg:`
+# line, also `config` command) so a stale image can never be mistaken for a
+# new configuration. esptool invocation mirrors esp32fun.py's flash path
+# (write_flash at the target's flash offset; esp32s3 = 0x0).
+ifeq ($(OS),Windows_NT)
+VENV_PY := $(ESP32FUN)/.venv/Scripts/python.exe
+else
+VENV_PY := $(ESP32FUN)/.venv/bin/python
+endif
+
+.PHONY: flash-only
+flash-only:
+	"$(VENV_PY)" -m esptool --chip $(CHIP) --port "$(PORT)" --baud $(BAUD) \
+	    write_flash 0x0 "$(PROJECT)/build/$(CHIP)/firmware.bin"
 
 # Everything below is provided by ESP32fun's make frontend:
 # all/build/clean/size/flash/ram/monitor/doctor/targets.

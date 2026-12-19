@@ -296,3 +296,17 @@ between the dump engine (16/40/80 MS/s) and the DSPs:
   boxcar null at 4 MHz + chirp processing gain; verify on hardware.
 - Static checker (tools/check_funsdr.py): no errors; ~35 KB of the patched
   48 KB DRAM budget.
+
+## Addendum 3 (bench round 1): the Wi-Fi module clock gate
+
+First hardware run crashed in sdr_init (two variants: with/without the
+UNVERIFIED ROM wrappers). Root cause found via the zsdr (esp-sdr-zephyr)
+CONFIG_ZSDR_PHY_ONLY radio_up() reference + IDF v5.3.1's OPEN-SOURCE HAL:
+the Wi-Fi module's digital clock must be enabled before any analog-domain
+access. IDF's periph_ll_wifi_module_enable_clk_clear_rst() (clk_gate_ll.h)
+sets bit 6 of SYSCON_WIFI_CLK_EN_REG (0x60026014, syscon_reg.h; register
+default 0xfffce030 has the bit clear = clock off at boot). Without it the
+chip-i2c bridge returns garbage (observed: LoadProhibited loading
+0x06828040 from the tune path). sdr_radio.c now calls sdr_wifi_module_enable()
+first in the bring-up sequence. The four UNVERIFIED ROM wrappers remain
+bisectable via the FUNSDR_ROM_* knobs; the boot banner prints the config.

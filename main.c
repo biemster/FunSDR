@@ -12,6 +12,17 @@
 
 #include "esp32fun.h"
 
+#if FUN_CONSOLE_USB
+/* USB-Serial-JTAG console: esp32fun's fun_putchar buffers until a '\n'
+ * (flush point), so per-character echo and the prompt would otherwise only
+ * appear batched at the next newline. fun_usb_flush is a ROM entry point
+ * (ESP32fun profiles.json rom_symbols; esp32fun.c already links it). */
+extern void fun_usb_flush(void);
+#define CONSOLE_FLUSH() fun_usb_flush()
+#else
+#define CONSOLE_FLUSH() ((void)0)
+#endif
+
 #include "funsdr.h"
 #include "sdr.h"
 #include "rateconv.h"
@@ -62,17 +73,33 @@ static void fu_strcpy(char *dst, const char *src)
     while ((*dst = *src) != '\0') { dst++; src++; }
 }
 
-/* Base-10 parse, saturating on overflow; returns 1 when at least one digit
- * was consumed. fu_parse_i32 adds an optional leading sign. */
+/* Base-10 or 0x-prefixed base-16 parse, saturating on overflow; returns 1
+ * when at least one digit was consumed. (Bench finding: the first version
+ * only accepted decimal — "0x40006000" parsed the leading '0', stopped at
+ * 'x' and reported success with value 0, so `peek 0x...` dereferenced NULL.)
+ * fu_parse_i32 adds an optional leading sign. */
 static int fu_parse_u32(const char *s, uint32_t *out)
 {
     const char *p = s;
     uint32_t v = 0;
-    if (*p < '0' || *p > '9') return 0;
-    while (*p >= '0' && *p <= '9') {
-        const uint32_t d = (uint32_t)(*p - '0');
-        v = (v > (0xFFFFFFFFu - d) / 10u) ? 0xFFFFFFFFu : v * 10u + d;
-        p++;
+    unsigned base = 10u;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16u; p += 2; }
+    {
+        char c = *p;
+        int ok = (c >= '0' && c <= '9') ||
+                 (base == 16u && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+        if (!ok) return 0;
+    }
+    for (; *p; p++) {
+        char c = *p;
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10u;
+        else break;
+        if (d >= base) break;
+        if (v > (0xFFFFFFFFu - d) / base) v = 0xFFFFFFFFu; /* saturate */
+        else v = v * base + d;
     }
     *out = v;
     return 1;
@@ -85,12 +112,7 @@ static int fu_parse_i32(const char *s, int32_t *out)
     uint32_t v = 0;
     if (*p == '-') { neg = 1; p++; }
     else if (*p == '+') { p++; }
-    if (*p < '0' || *p > '9') return 0;
-    while (*p >= '0' && *p <= '9') {
-        const uint32_t d = (uint32_t)(*p - '0');
-        v = (v > (0xFFFFFFFFu - d) / 10u) ? 0xFFFFFFFFu : v * 10u + d;
-        p++;
-    }
+    if (!fu_parse_u32(p, &v)) return 0;
     *out = neg ? -(int32_t)v : (int32_t)v;
     return 1;
 }
@@ -136,9 +158,34 @@ static void shell_print_banner(void)
     fun_printf("type 'help' for commands\n");
 }
 
+static void shell_prompt(void)
+{
+    fun_printf("fun> ");
+    CONSOLE_FLUSH();
+}
+
+/* Self-reporting build configuration: bench iteration without guesswork —
+ * every boot prints exactly which ROM-init wrappers (and other knobs) are
+ * compiled in. A stale image can no longer masquerade as a new config. */
+static void print_config(void)
+{
+    fun_printf("cfg: rom-init i2cmst=%d wakeup=%d reginit=%d bbpllcal=%d | "
+               "logs=%d gainforce=%d skiptune=%d fe=%d | pool=%d lte-cap=%d bank=%08x\n",
+               (int)FUNSDR_ROM_I2CMST_INIT, (int)FUNSDR_ROM_WAKEUP_INIT,
+               (int)FUNSDR_ROM_REG_INIT, (int)FUNSDR_ROM_BBPLLCAL,
+               (int)FUNSDR_SDR_LOGS, (int)FUNSDR_SDR_RX_GAIN_FORCE,
+               (int)FUNSDR_SKIP_TUNE, (int)FUNSDR_RX_FE_TXON,
+               (int)FUNSDR_POOL_SAMPLES, (int)LTE_SCAN_CAP_SAMPLES,
+               (unsigned)SDR_BANK_ADDR);
+}
+
 static void shell_print_help(void)
 {
     fun_printf(
+        "config                show this build's compiled-in configuration\n"
+        "probe <blk> <reg> [h] raw chip-i2c read (bench diagnostic)\n"
+        "probeall              chip-i2c survey of the RF PLL/LO blocks\n"
+        "peek <addr> <len>     hex-dump memory (ROM/RAM) for disassembly\n"
         "freq <mhz>            set LO frequency (700..2600)\n"
         "xtal <ppb>            crystal correction, ppb (-200..200)\n"
         "lpf <code|-1>         RX analog LPF code (0 widest..63 narrowest)\n"
@@ -445,6 +492,62 @@ static void cmd_fastlock(char **argv, int argc)
                sdr_fastlock_is_on() ? "~300 us" : "~3 ms");
 }
 
+/* ---- Bench diagnostics (see PLAN addendum 3 / sdr.h knobs) ---------------- */
+
+static void cmd_probe(char **argv, int argc)
+{
+    uint32_t block, reg, host = 1, val = 0;
+    if (argc < 3 || !parse_u32(argv[1], &block) || !parse_u32(argv[2], &reg)) {
+        fun_printf("usage: probe <block> <reg> [host]   (host default 1)\n");
+        return;
+    }
+    if (argc >= 4) parse_u32(argv[3], &host);
+    int r = sdr_probe_i2c(block, host, reg, &val);
+    if (r == FUNSDR_OK)
+        fun_printf("i2c[%u:%u h%u] = %08x\n", (unsigned)block, (unsigned)reg,
+                   (unsigned)host, (unsigned)val);
+    else
+        fun_printf("probe: error %d\n", r);
+}
+
+static void cmd_probeall(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    static const struct { uint32_t block, reg; const char *name; } regs[] = {
+        {0x62, 1,  "RFPLL cap1"},
+        {0x62, 2,  "RFPLL cap2"},
+        {0x62, 12, "RFPLL stat"},
+        {0x63, 3,  "SDM lsb"},
+        {0x65, 0,  "LOSEL"},
+    };
+    fun_printf("%-11s %8s %8s %8s %8s %8s\n", "reg", "h0", "h1", "h2", "h3", "h4");
+    for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        fun_printf("%-11s", regs[i].name);
+        for (unsigned h = 0; h < 5; h++) {
+            uint32_t v = 0;
+            (void)sdr_probe_i2c(regs[i].block, h, regs[i].reg, &v);
+            fun_printf(" %08x", (unsigned)v);
+        }
+        fun_printf("\n");
+    }
+}
+
+static void cmd_peek(char **argv, int argc)
+{
+    uint32_t addr, len;
+    if (argc < 3 || !parse_u32(argv[1], &addr) || !parse_u32(argv[2], &len)) {
+        fun_printf("usage: peek <addr> <len>   (hex dump, max 4096)\n");
+        return;
+    }
+    if (len == 0 || len > 4096) len = 4096;
+    const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)addr;
+    for (uint32_t i = 0; i < len; i++) {
+        if ((i % 16) == 0) fun_printf("%08x: ", (unsigned)(addr + i));
+        fun_printf("%02x ", p[i]);
+        if ((i % 16) == 15 || i == len - 1) fun_printf("\n");
+    }
+}
+
 static void cmd_lpf(char **argv, int argc)
 {
     int32_t code;
@@ -475,6 +578,10 @@ static void run_command(char *line)
     if (argc == 0) return;
 
     if (!fu_strcmp(argv[0], "help")) shell_print_help();
+    else if (!fu_strcmp(argv[0], "config")) print_config();
+    else if (!fu_strcmp(argv[0], "probe")) cmd_probe(argv, argc);
+    else if (!fu_strcmp(argv[0], "probeall")) cmd_probeall(argv, argc);
+    else if (!fu_strcmp(argv[0], "peek")) cmd_peek(argv, argc);
     else if (!fu_strcmp(argv[0], "freq")) cmd_freq(argv, argc);
     else if (!fu_strcmp(argv[0], "xtal")) cmd_xtal(argv, argc);
     else if (!fu_strcmp(argv[0], "lpf")) cmd_lpf(argv, argc);
@@ -500,6 +607,8 @@ int main(void)
     cmd_line[0] = 0;
 
     shell_print_banner();
+    print_config();
+    shell_prompt();
 
     int r = sdr_init();
     if (r != FUNSDR_OK) {
@@ -510,30 +619,42 @@ int main(void)
         sdr_set_freq_mhz(2437);
     }
 
+    int saw_cr = 0;
     for (;;) {
         uint8_t c;
         if (fun_getchar(&c)) {
             Delay_Ms(1);
             continue;
         }
+        /* Terminals like ESP32fun's miniterm send CRLF on Enter: the \n that
+         * follows a \r must not run the line a second time (that double-
+         * prompted: \r executed + prompted, \n re-prompted on its own). */
+        if (c == '\n' && saw_cr) {
+            saw_cr = 0;
+            continue;
+        }
+        saw_cr = (c == '\r');
         if (c == '\r' || c == '\n') {
             fun_printf("\n");
             cmd_line[cmd_len] = 0;
             if (cmd_len) run_command(cmd_line);
             cmd_len = 0;
             cmd_line[0] = 0;
+            shell_prompt();
             continue;
         }
         if (c == 127 || c == 8) { /* backspace */
             if (cmd_len) {
                 cmd_len--;
                 fun_printf("\b \b");
+                CONSOLE_FLUSH();
             }
             continue;
         }
         if (c >= 32 && c < 127 && cmd_len < CMD_MAX - 1) {
             cmd_line[cmd_len++] = (char)c;
             fun_putchar(c);
+            CONSOLE_FLUSH();   /* live echo (USB console buffers per char) */
         }
     }
     /* not reached */

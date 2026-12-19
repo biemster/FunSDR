@@ -8,6 +8,63 @@
 
 #include "funsdr.h"
 
+/* ---- Build-time knobs (public: the boot banner and `config` command print
+ * them, so every image self-reports its configuration — bench iteration
+ * without guesswork) -------------------------------------------------------
+ *   FUNSDR_SDR_LOGS            1 = fun_printf("[sdr] ...") diagnostics on.
+ *   FUNSDR_SDR_UNVERIFIED_ROM  1 (default) = sdr_radio.c may call the UNVERIFIED
+ *                              ROM PHY init entries through their best-effort
+ *                              wrappers; 0 = call none. Umbrella for the four
+ *                              bisection knobs below (first-bench crashes made
+ *                              per-call control necessary; see sdr_radio.c).
+ *   FUNSDR_ROM_I2CMST_INIT     chip-i2c master config tables (rom_i2cmst_reg_init)
+ *   FUNSDR_ROM_WAKEUP_INIT     PHY wake path (rom_phy_wakeup_init)
+ *   FUNSDR_ROM_REG_INIT        PHY register tables (rom_phy_reg_init)
+ *   FUNSDR_ROM_BBPLLCAL        BBPLL calibration (rom_phy_bbpll_cal)
+ *                              each defaults to FUNSDR_SDR_UNVERIFIED_ROM;
+ *                              set individually (1/0) to bisect which ROM
+ *                              calls are safe/needed on real hardware.
+ *   FUNSDR_SDR_RX_GAIN_FORCE   1 = sdr_set_rx_gain_index() may call the
+ *                              UNVERIFIED rom_rx_gain_force; 0 (default) =
+ *                              the setter reports FUNSDR_ENODEV. */
+#ifndef FUNSDR_SDR_LOGS
+#define FUNSDR_SDR_LOGS 0
+#endif
+#ifndef FUNSDR_SDR_UNVERIFIED_ROM
+#define FUNSDR_SDR_UNVERIFIED_ROM 1
+#endif
+#ifndef FUNSDR_SDR_RX_GAIN_FORCE
+#define FUNSDR_SDR_RX_GAIN_FORCE 0
+#endif
+#ifndef FUNSDR_ROM_I2CMST_INIT
+#define FUNSDR_ROM_I2CMST_INIT FUNSDR_SDR_UNVERIFIED_ROM
+#endif
+#ifndef FUNSDR_ROM_WAKEUP_INIT
+#define FUNSDR_ROM_WAKEUP_INIT FUNSDR_SDR_UNVERIFIED_ROM
+#endif
+#ifndef FUNSDR_ROM_REG_INIT
+#define FUNSDR_ROM_REG_INIT FUNSDR_SDR_UNVERIFIED_ROM
+#endif
+#ifndef FUNSDR_ROM_BBPLLCAL
+#define FUNSDR_ROM_BBPLLCAL FUNSDR_SDR_UNVERIFIED_ROM
+#endif
+/* FUNSDR_SKIP_TUNE 1 = sdr_init() stops after the analog bring-up
+ * (radio_up): no PLL seed, no first tune. Bench-diagnostic mode — the
+ * console comes up even when the tune path faults, so `probe`/`peek` can
+ * inspect the radio live. 0 (default) = full init. */
+#ifndef FUNSDR_SKIP_TUNE
+#define FUNSDR_SKIP_TUNE 0
+#endif
+/* FUNSDR_RX_FE_TXON 1 = sdr_rx_front_end() clears the front end's force-TX
+ * bit (0x60006000 bit 1) like NoModem's rx_front_end does. Bench finding:
+ * with the radio only partially brought up (no full phy_enable), that RMW
+ * faults — the FE block returns garbage on the bus (LoadProhibited, bench
+ * round 2). Default 0 = skip: power-on state is already not-force-TX, so
+ * the RX path needs no clear. Revisit once the PHY bring-up is complete. */
+#ifndef FUNSDR_RX_FE_TXON
+#define FUNSDR_RX_FE_TXON 0
+#endif
+
 /* Supported tuning range. LoRa-style work lives on the 2.4 GHz band
  * (2400-2500 MHz covers Wi-Fi channels 1-13 + 14 region); LTE cell centers
  * for the downlink scanner span the low/mid bands the S3 front end reaches.
@@ -131,6 +188,13 @@ int  sdr_tx_tone(int enable, int32_t offset_hz, int atten_db);
  * offset_hz from the LO (used for bench alignment; see NoModem/esp-sdr). */
 
 /* ---- Diagnostics --------------------------------------------------------- */
+
+int sdr_probe_i2c(uint32_t block, uint32_t host, uint32_t reg, uint32_t *val);
+/* Raw chip-i2c read (ROM_CHIP_I2C_READREG) for bench diagnosis: tests
+ * whether an analog block responds on a given i2c host WITHOUT any tune
+ * path involvement. Returns FUNSDR_OK with *val, or FUNSDR_EINVAL/
+ * FUNSDR_ETIMEOUT if the ROM read faults... (it cannot be caught; a bad
+ * block/host combination may hang or return garbage — that IS the data). */
 
 typedef struct {
     uint32_t freq_mhz;

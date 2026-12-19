@@ -34,7 +34,6 @@ uint32_t sdr_stat_timeouts  = 0;
  * sdr_regs.h so rx/tx use the identical code paths. The UNVERIFIED-ROM
  * wrappers below are only meaningful at bring-up, so they stay here. */
 
-#if FUNSDR_SDR_UNVERIFIED_ROM
 /*
  * Best-effort wrappers over UNVERIFIED sdr_rom.h entries (signatures guessed
  * from the ROM linker names and their role in the vendor bring-up; the ROM
@@ -42,11 +41,23 @@ uint32_t sdr_stat_timeouts  = 0;
  * phy_enable() that happen to live in ROM). These are the closest documented
  * equivalent of the IDF calls NoModem's radio_up() made:
  *   esp_wifi_bt_power_domain_on() + wifi_module_enable() + esp_phy_enable().
- * TODO(hardware-validation): confirm on an S3 that this sequence leaves the
- * analog domain responsive to rom_chip_i2c_* and the dump engine; if a board
- * hangs or the bank stays silent, first try dropping/adding these calls one
- * at a time (build with -DFUNSDR_SDR_UNVERIFIED_ROM=0 to call none of them).
+ *
+ * FIRST BENCH CRASHES (2026-12-19, all four enabled): LoadProhibited inside
+ * ROM PHY code touching phy_param_rom. With all four disabled: a second
+ * crash in the tune/front-end path around chip-i2c. The four calls are
+ * therefore split into independent bisection knobs — set them individually
+ * (via the Makefile DEFINES line) to find which are safe and which the
+ * analog bring-up actually needs:
+ *   FUNSDR_ROM_I2CMST_INIT / FUNSDR_ROM_WAKEUP_INIT /
+ *   FUNSDR_ROM_REG_INIT / FUNSDR_ROM_BBPLLCAL
+ * Each defaults to the umbrella FUNSDR_SDR_UNVERIFIED_ROM (sdr_regs.h).
+ * TODO(hardware-validation): resolve the real signatures/needs per call;
+ * until then, enable only the ones the bisection proves safe.
  */
+/* The four bisection knobs are defined in sdr.h (public; the boot banner
+ * and `config` command print them). */
+
+#if FUNSDR_ROM_I2CMST_INIT
 static void sdr_rom_i2cmst_init(void)
 {
     /* rom_i2cmst_reg_init(): writes the chip-i2c master config tables so the
@@ -54,7 +65,9 @@ static void sdr_rom_i2cmst_init(void)
     void (*fn)(void) = (void (*)(void))(uintptr_t)ROM_I2C_MST_REG_INIT;
     fn();
 }
+#endif
 
+#if FUNSDR_ROM_WAKEUP_INIT
 static void sdr_rom_phy_wakeup_init(void)
 {
     /* rom_phy_wakeup_init(): the PHY's wake path; runs before reg_init in the
@@ -62,7 +75,9 @@ static void sdr_rom_phy_wakeup_init(void)
     void (*fn)(void) = (void (*)(void))(uintptr_t)ROM_PHY_WARMUP_INIT;
     fn();
 }
+#endif
 
+#if FUNSDR_ROM_REG_INIT
 static void sdr_rom_phy_reg_init(void)
 {
     /* rom_phy_reg_init(): loads the PHY's register tables (the ROM-resident
@@ -70,7 +85,9 @@ static void sdr_rom_phy_reg_init(void)
     void (*fn)(void) = (void (*)(void))(uintptr_t)ROM_PHY_REG_INIT;
     fn();
 }
+#endif
 
+#if FUNSDR_ROM_BBPLLCAL
 static void sdr_rom_bbpll_cal(void)
 {
     /* rom_phy_bbpll_cal(): baseband PLL calibration; the vendor PHY runs it
@@ -78,24 +95,43 @@ static void sdr_rom_bbpll_cal(void)
     void (*fn)(void) = (void (*)(void))(uintptr_t)ROM_PHY_BBPLL_CAL;
     fn();
 }
+#endif
 
 static void sdr_phy_tables_init(void)
 {
+#if FUNSDR_ROM_I2CMST_INIT
     sdr_rom_i2cmst_init();
+#endif
+#if FUNSDR_ROM_WAKEUP_INIT
     sdr_rom_phy_wakeup_init();
+#endif
+#if FUNSDR_ROM_REG_INIT
     sdr_rom_phy_reg_init();
+#endif
+#if FUNSDR_ROM_BBPLLCAL
     sdr_rom_bbpll_cal();
+#endif
+#if !(FUNSDR_ROM_I2CMST_INIT || FUNSDR_ROM_WAKEUP_INIT || \
+      FUNSDR_ROM_REG_INIT || FUNSDR_ROM_BBPLLCAL)
+    /* All four disabled: the analog tables are whatever the ROM boot left
+     * behind; chip-i2c may not reach the RF/BB blocks at all. */
+    SDR_LOGW("all UNVERIFIED ROM PHY init calls disabled\n");
+#endif
 }
-#else
-/* UNVERIFIED-ROM calls disabled by build flag: the analog tables are then
- * whatever the ROM boot left behind; captures may come back all-marker. */
-static void sdr_phy_tables_init(void)
-{
-    SDR_LOGW("UNVERIFIED ROM PHY init disabled by FUNSDR_SDR_UNVERIFIED_ROM=0\n");
-}
-#endif /* FUNSDR_SDR_UNVERIFIED_ROM */
 
 /* ---- Radio up / down -------------------------------------------------------- */
+
+/* Enable the Wi-Fi module's digital clock — the IDF open-source recipe
+ * (periph_ll_wifi_module_enable_clk_clear_rst(), IDF v5.3.1 clk_gate_ll.h;
+ * see sdr_regs.h for the full provenance). zsdr's PHY_ONLY path runs this
+ * before phy enable; without it the analog domain is unclocked and every
+ * chip-i2c access returns garbage (first bench crashes). IDF's function
+ * additionally clears mask 0 of the reset register (a no-op write) — we
+ * likewise leave the module resets alone (power-on default: not in reset). */
+static void sdr_wifi_module_enable(void)
+{
+    SDR_SYSCON_WIFI_CLK_EN_REG |= SDR_WIFI_CLK_BIT;
+}
 
 static int sdr_radio_up(void)
 {
@@ -104,20 +140,19 @@ static int sdr_radio_up(void)
      * 1. esp_timer_init(): dropped — only the vendor PLL tracking timer needs
      *    it and FunSDR runs no timers (documented de-IDF substitution).
      *
-     * 2. esp_wifi_bt_power_domain_on() + wifi_module_enable(): IDF helpers
-     *    with no reference-backed S3 register recipe in our sources and no
-     *    libphy to call. The ROM PHY init sequence below is the closest
-     *    documented equivalent; on S3 the modem domain is up out of ROM boot.
-     *    TODO(hardware-validation): if the radio stays deaf, an explicit
-     *    MODEM/SYSTEM clock-enable write for the Wi-Fi module is the first
-     *    thing to add (address not derivable from our references — do not
-     *    guess it).
+     * 2. esp_wifi_bt_power_domain_on() + wifi_module_enable(): the module
+     *    clock-enable half is now implemented from IDF's OPEN-SOURCE HAL
+     *    (sdr_wifi_module_enable() above — the recipe zsdr's PHY_ONLY path
+     *    uses); the power-domain half has no S3 register recipe in our
+     *    sources (on S3 the modem domain appears to be up out of ROM boot —
+     *    the first bench run will say).
      *
      * 3. esp_phy_enable(PHY_MODEM_WIFI): replaced by the ROM-resident parts
      *    of the vendor bring-up (best-effort wrappers above), then the
      *    CONFIRMED analog sequence the ESPARGOS S3 receiver runs right after
      *    the Wi-Fi stack bring-up (receiver.c prepare_rx()).
      */
+    sdr_wifi_module_enable();   /* syscon clock gate FIRST (IDF recipe) */
     sdr_phy_tables_init();
 
     /* 4. phy_wifi_enable_set(1) had no IDF-less equivalent; the pbus workmode
@@ -143,12 +178,31 @@ int sdr_init(void)
     int ret = sdr_radio_up();
     if (ret != FUNSDR_OK) return ret;
 
+#if FUNSDR_SKIP_TUNE
+    /* Bench-diagnostic mode (sdr.h): analog bring-up only — the console
+     * comes up even if the PLL seed/tune path would fault, so `probe` and
+     * `peek` can inspect the radio live. sdr_ready stays false: capture/TX
+     * commands report FUNSDR_ENODEV until a full build is reflashed. */
+    sdr_ready = false;
+    SDR_LOGW("SKIP_TUNE: radio up, PLL seed/tune skipped\n");
+    return FUNSDR_OK;
+#else
     sdr_pll_seed();          /* anchor the direct-PLL model (sdr_tune.c) */
     sdr_fastlock_reset();
     sdr_rx_prepare();        /* tune the default channel + settle */
     sdr_ready = true;
+#endif
     SDR_LOGI("receiver ready, bank 0x%08x, LO %u MHz\n",
              (unsigned)SDR_BANK_ADDR, (unsigned)sdr_freq_mhz);
+    return FUNSDR_OK;
+}
+
+int sdr_probe_i2c(uint32_t block, uint32_t host, uint32_t reg, uint32_t *val)
+{
+    if (val == NULL) return FUNSDR_EINVAL;
+    ROM_ENTER_CRITICAL_PHY();
+    *val = ROM_CHIP_I2C_READREG(block, host, reg);
+    ROM_EXIT_CRITICAL_PHY();
     return FUNSDR_OK;
 }
 

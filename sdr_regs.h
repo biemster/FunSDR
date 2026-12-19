@@ -20,27 +20,43 @@
 
 #include "esp32fun.h"   /* FUN_REG(), fun_cycle_count(), fun_cpu_mhz(), fun_printf() */
 #include "funsdr.h"     /* SDR_BANK_ADDR, word layout, error codes */
+#include "sdr.h"        /* public API + build-time knobs */
 #include "sdr_rom.h"    /* ROM PHY table: ROM_PBUS_*, ROM_CHIP_I2C_*, ROM_*_CRITICAL_PHY */
 
-/* Build-time knobs:
- *   FUNSDR_SDR_LOGS            1 = fun_printf("[sdr] ...") diagnostics on.
- *   FUNSDR_SDR_UNVERIFIED_ROM  1 (default) = sdr_radio.c may call the UNVERIFIED
- *                              ROM PHY init entries through their best-effort
- *                              wrappers; 0 = call none of them (boot leaves the
- *                              analog tables uninitialized).
- *   FUNSDR_SDR_RX_GAIN_FORCE   1 = sdr_set_rx_gain_index() may call the
- *                              UNVERIFIED rom_rx_gain_force through its
- *                              best-effort wrapper; 0 (default) = the setter
- *                              reports FUNSDR_ENODEV for manual gains. */
-#ifndef FUNSDR_SDR_LOGS
-#define FUNSDR_SDR_LOGS 0
-#endif
-#ifndef FUNSDR_SDR_UNVERIFIED_ROM
-#define FUNSDR_SDR_UNVERIFIED_ROM 1
-#endif
-#ifndef FUNSDR_SDR_RX_GAIN_FORCE
-#define FUNSDR_SDR_RX_GAIN_FORCE 0
-#endif
+/* Build-time knobs (FUNSDR_SDR_LOGS, FUNSDR_SDR_UNVERIFIED_ROM and the four
+ * FUNSDR_ROM_* bisection knobs, FUNSDR_SDR_RX_GAIN_FORCE) live in sdr.h —
+ * they are public build configuration, printed by the boot banner and the
+ * `config` console command. */
+
+/* ---- Wi-Fi module clock/reset (syscon block) ------------------------------
+ * The missing bring-up step from the first bench crashes: with the module
+ * clock off, the analog domain is unclocked -- chip-i2c reads return garbage
+ * and the ROM PHY tables misbehave (LoadProhibited crashes at boot).
+ *
+ * Provenance: ESP-IDF v5.3.1 OPEN-SOURCE HAL (Apache-2.0), no guessing:
+ *   - components/hal/esp32s3/include/hal/clk_gate_ll.h:
+ *       periph_ll_wifi_module_enable_clk_clear_rst() =
+ *         DPORT_SET_PERI_REG_MASK(SYSTEM_WIFI_CLK_EN_REG, SYSTEM_WIFI_CLK_WIFI_EN_M)
+ *         DPORT_CLEAR_PERI_REG_MASK(SYSTEM_CORE_RST_EN_REG, 0)  (a no-op write)
+ *   - components/soc/esp32s3/include/soc/syscon_reg.h:
+ *       SYSTEM_WIFI_CLK_EN_REG = SYSCON_WIFI_CLK_EN_REG = SYSCON base (0x60026000) + 0x14
+ *       SYSTEM_CORE_RST_EN_REG = SYSCON_WIFI_RST_EN_REG = base + 0x18
+ *       Wi-Fi clock bits comment: "Mask for all Wifi clock bits, 6" -> bit 6
+ *       (the Bluetooth analogy in the same file -- bits 11,16,17 -> BIT(11),
+ *       BIT(16)|BIT(17) -- confirms the comment format); register default
+ *       0xfffce030 has bit 6 CLEAR: Wi-Fi clock off until enabled.
+ *       Reset bits: WIFIBB=BIT(0), FE=BIT(1), WIFIMAC=BIT(2); default 0x0.
+ *   - zsdr (esp-sdr-zephyr) CONFIG_ZSDR_PHY_ONLY radio_up() calls exactly
+ *     this before esp_phy_enable() -- the same vendor sequence NoModem got
+ *     from the IDF wifi driver.
+ * TODO(hardware-validation): bit 6 is derived from the IDF comment + the
+ * register default; if the radio stays deaf after this, also try pulsing the
+ * module resets (set/clear WIFIBB|FE|WIFIMAC in the RST register after the
+ * clock enable, per periph_ll_reset()). */
+#define SDR_SYSCON_WIFI_CLK_EN_REG  FUN_REG(0x60026014u)
+#define SDR_SYSCON_WIFI_RST_EN_REG  FUN_REG(0x60026018u)
+#define SDR_WIFI_CLK_BIT            (1u << 6)
+#define SDR_WIFI_RST_MASK           0x7u   /* WIFIBB | FE | WIFIMAC */
 
 /* ---- Conditional logging (default off; -DFUNSDR_SDR_LOGS=1 to enable) ---- */
 
@@ -221,8 +237,8 @@ static inline void sdr_set_txclk(uint32_t en) { ROM_SET_TXCLK_EN(en); }
  * end's force-TX-on bit is 0x60006000 bit 1). */
 static inline void sdr_fe_txon(uint32_t en)
 {
-    if (en) FUN_REG(SDR_FE_TXON_REG) |= SDR_FE_TXON_BIT;
-    else    FUN_REG(SDR_FE_TXON_REG) &= ~SDR_FE_TXON_BIT;
+    if (en) SDR_FE_TXON_REG |= SDR_FE_TXON_BIT;
+    else    SDR_FE_TXON_REG &= ~SDR_FE_TXON_BIT;
 }
 
 /* ---- Internal shared state (sdr_radio.c) ----------------------------------- */

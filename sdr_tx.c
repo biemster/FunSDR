@@ -57,7 +57,7 @@ int sdr_dac_begin(void)
     if (!sdr_ready) return FUNSDR_ENODEV;
     sdr_tx_front_end(true);
     sdr_busy_wait_us(sdr_retune_settle_us());
-    sdr_dac_saved_owner = FUN_REG(SDR_SRAM_OWNER_REG);
+    sdr_dac_saved_owner = SDR_SRAM_OWNER_REG;
     return FUNSDR_OK;
 }
 
@@ -74,24 +74,24 @@ int sdr_dac_fire(uint32_t words)
     ROM_ENTER_CRITICAL_PHY();
     /* The DAC engine reads the bank the owner register points at; the DAC
      * trigger register (0x60033d64) mirrors the dump control bit layout. */
-    FUN_REG(SDR_DAC_TRIG_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = (sdr_dac_saved_owner & ~SDR_SRAM_OWNER_M) |
+    SDR_DAC_TRIG_REG = 0u;
+    SDR_SRAM_OWNER_REG = (sdr_dac_saved_owner & ~SDR_SRAM_OWNER_M) |
                                   SDR_SRAM_OWNER_BANK;
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl;                        /* arm */
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl | SDR_DUMP_CTRL_TRIGGER; /* trigger... */
-    FUN_REG(SDR_DAC_TRIG_REG) = ctrl;                         /* ...as a pulse */
+    SDR_DAC_TRIG_REG = ctrl;                        /* arm */
+    SDR_DAC_TRIG_REG = ctrl | SDR_DUMP_CTRL_TRIGGER; /* trigger... */
+    SDR_DAC_TRIG_REG = ctrl;                         /* ...as a pulse */
 
     uint32_t start = fun_cycle_count();
     bool done;
     do {
-        done = (FUN_REG(SDR_DAC_TRIG_REG) & SDR_DUMP_CTRL_DONE) != 0u;
+        done = (SDR_DAC_TRIG_REG & SDR_DUMP_CTRL_DONE) != 0u;
     } while (!done &&
              (uint32_t)(fun_cycle_count() - start) <
                  SDR_DUMP_TIMEOUT_US * sdr_cycles_per_us());
 
-    FUN_REG(SDR_DAC_TRIG_REG) = 0u;
-    FUN_REG(SDR_DUMP_CTRL_REG) = 0u;
-    FUN_REG(SDR_SRAM_OWNER_REG) = sdr_dac_saved_owner;
+    SDR_DAC_TRIG_REG = 0u;
+    SDR_DUMP_CTRL_REG = 0u;
+    SDR_SRAM_OWNER_REG = sdr_dac_saved_owner;
     ROM_EXIT_CRITICAL_PHY();
 
     return done ? FUNSDR_OK : FUNSDR_ETIMEOUT;
