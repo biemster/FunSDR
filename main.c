@@ -186,6 +186,12 @@ static void shell_print_help(void)
         "probe <blk> <reg> [h] raw chip-i2c read (bench diagnostic)\n"
         "probeall              chip-i2c survey of the RF PLL/LO blocks\n"
         "peek <addr> <len>     hex-dump memory (ROM/RAM) for disassembly\n"
+        "phyparam              register zero PHY-param table (experiment)\n"
+        "phywakeup             run ROM PHY wakeup method (experiment)\n"
+        "phyreginit            run ROM PHY register-init method (experiment)\n"
+        "phybbpll [0|1]        run ROM BBPLL calibration (experiment)\n"
+        "ringtest              step-wise ring-start crash isolation (debug)\n"
+        "snaptest [n]          step-wise snapshot capture, NoModem sequence\n"
         "freq <mhz>            set LO frequency (700..2600)\n"
         "xtal <ppb>            crystal correction, ppb (-200..200)\n"
         "lpf <code|-1>         RX analog LPF code (0 widest..63 narrowest)\n"
@@ -564,6 +570,151 @@ static void cmd_peek(char **argv, int argc)
     if (printed) fun_printf("\n");
 }
 
+/* ---- PHY bring-up experiment (bench round: ROM reverse engineering) -------
+ * Decoded from the S3 ROM (see bench/ analysis): the ROM creates a PHY object
+ * at 0x3fcef3d4 with a populated method table, but leaves phy_param_rom
+ * (0x3fcef81c) NULL. The wakeup/reginit methods dereference it (crash #1:
+ * l8ui a13, [phy_param_rom], 0xd1 with NULL). rom_phy_param_addr(arg) stores
+ * arg into phy_param_rom — IDF's libphy uses it to register its calibrated
+ * parameter table. These commands register a zero-filled stand-in table and
+ * run the init methods step by step, so the bench can watch where (if) the
+ * analog domain comes alive. Zero calibration => radio stays dead but should
+ * not fault; every step is a separate command to isolate crashes.
+ * TRAMPOLINE ADDRESSES from esp32s3.rom.ld (verified against live ROM dumps).
+ */
+typedef void (*rom_phy_param_fn)(void *);
+typedef void (*rom_phy_void_fn)(void);
+typedef void (*rom_phy_u32_fn)(uint32_t);
+#define ROM_PHY_PARAM_ADDR ((rom_phy_param_fn) 0x40006324u)
+#define ROM_PHY_WAKEUP     ((rom_phy_void_fn)   0x40006348u)
+#define ROM_PHY_REGINIT    ((rom_phy_void_fn)   0x40006330u)
+#define ROM_PHY_BBPLLCAL   ((rom_phy_u32_fn)    0x4000630cu)
+
+static uint8_t phy_zero_table[1024]; /* stand-in for libphy's cal table */
+
+static void cmd_phyparam(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    ROM_PHY_PARAM_ADDR(phy_zero_table);
+    fun_printf("phy_param_rom registered (zero table %p)\n", (void *)phy_zero_table);
+}
+
+static void cmd_phywakeup(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    fun_printf("wakeup: calling...\n");
+    ROM_PHY_WAKEUP();
+    fun_printf("wakeup: returned\n");
+}
+
+static void cmd_phyreginit(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    fun_printf("reginit: calling...\n");
+    ROM_PHY_REGINIT();
+    fun_printf("reginit: returned\n");
+}
+
+static void cmd_phybbpll(char **argv, int argc)
+{
+    uint32_t arg = 0;
+    if (argc >= 2) parse_u32(argv[1], &arg);
+    fun_printf("bbpllcal(%u): calling...\n", (unsigned)arg);
+    ROM_PHY_BBPLLCAL(arg);
+    fun_printf("bbpllcal: returned\n");
+}
+
+/* ---- Bench debug: isolate the ring-start crash ----------------------------
+ * Steps the exact sdr_ring_start sequence with a flushed print after every
+ * stage (and .bss touches between), so the console shows precisely which
+ * stage faults: owner handoff vs engine start vs index read. */
+static void cmd_ringtest(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    volatile uint32_t *ctrl  = (volatile uint32_t *)0x60033d5cu;
+    volatile uint32_t *lane  = (volatile uint32_t *)0x60033d90u;
+    volatile uint32_t *owner = (volatile uint32_t *)0x600c101cu;
+    volatile uint32_t *widx  = (volatile uint32_t *)0x60033d60u;
+    static uint32_t touch; /* .bss sentinel — tests CPU SRAM access */
+    const uint32_t saved = *owner;
+    fun_printf("1 owner=0x%08x\n", (unsigned)saved);
+    *owner = (saved & ~0xfu) | 4u;                 /* hand bank block to engine */
+    fun_printf("2 handed off owner=0x%08x\n", (unsigned)*owner);
+    touch = 0x12345678u;
+    fun_printf("3 sram touch ok %08x\n", (unsigned)touch);
+    *lane = 0x000c2040u;
+    *ctrl = 0u;
+    *ctrl = 0x80000000u | 0x00024000u | (1u << 16); /* run|circular|16MS/s */
+    fun_printf("4 engine started\n");
+    const uint32_t i1 = *widx;
+    fun_printf("5 idx1=0x%08x\n", (unsigned)i1);
+    touch = 0x9abcdef0u;
+    fun_printf("6 sram touch2 ok %08x\n", (unsigned)touch);
+    for (volatile uint32_t d = 0; d < 200000u; d++) { /* ~ms: let engine run */ }
+    const uint32_t i2 = *widx;
+    fun_printf("7 idx2=0x%08x\n", (unsigned)i2);
+    *ctrl = 0u;
+    *owner = saved;
+    fun_printf("8 stopped+restored owner=0x%08x\n", (unsigned)*owner);
+}
+
+/* ---- Bench debug: step-wise snapshot capture (NoModem sequence) ------------
+ * Mirrors NoModem capture_locked() exactly — ctrl=0, config, usage handoff,
+ * ctrl=RUN|rate|count, trigger pulse, DONE wait — but WITHOUT
+ * ROM_ENTER_CRITICAL_PHY (NoModem does not use it; if it masks interrupts and
+ * the engine misbehaves, the whole chip including USB dies). Prints after
+ * every stage so a hang points at the exact register write. */
+static void cmd_snaptest(char **argv, int argc)
+{
+    uint32_t n = 4096;
+    if (argc >= 2) parse_u32(argv[1], &n);
+    if (n == 0 || n > SDR_CAPTURE_MAX) n = SDR_CAPTURE_MAX;
+
+    volatile uint32_t *ctrl  = (volatile uint32_t *)0x60033d5cu;
+    volatile uint32_t *cfg   = (volatile uint32_t *)0x60033d90u;
+    volatile uint32_t *usage = (volatile uint32_t *)0x600c101cu;
+    volatile uint32_t *bank  = (volatile uint32_t *)(uintptr_t)SDR_BANK_ADDR;
+
+    fun_printf("1 sentinel fill %u...\n", (unsigned)n);
+    for (uint32_t w = 0; w < n; w++) bank[w] = 0xa5a0055au;
+    fun_printf("2 fill done\n");
+
+    const uint32_t saved = *usage;
+    fun_printf("3 usage=0x%08x\n", (unsigned)saved);
+    *usage = (saved & ~0xfu) | 4u;             /* bank 2 = 0x3fcd0000 */
+    fun_printf("4 handed off usage=0x%08x\n", (unsigned)*usage);
+
+    *ctrl = 0u;
+    fun_printf("5 ctrl=0\n");
+    *cfg = 0x000c2040u;
+    fun_printf("6 config=IQ\n");
+
+    const uint32_t c = 0x80000000u /*RUN*/ | (1u << 16) /*16MS/s*/ |
+                         (n & 0x3fffu);
+    *ctrl = c;
+    fun_printf("7 ctrl=arm 0x%08x\n", (unsigned)c);
+    *ctrl = c | 0x00080000u;                   /* TRIGGER bit 19 */
+    fun_printf("8 trigger\n");
+    *ctrl = c;
+    fun_printf("9 re-armed\n");
+
+    uint32_t start = fun_cycle_count();
+    bool done = false;
+    do {
+        done = (*ctrl & 0x00040000u) != 0u;    /* DONE bit 18 */
+    } while (!done &&
+             (uint32_t)(fun_cycle_count() - start) < 50000u * 240u);
+    fun_printf("10 done=%d ctrl=0x%08x\n", (int)done, (unsigned)*ctrl);
+
+    *ctrl = 0u;
+    *usage = saved;
+    fun_printf("11 disarmed\n");
+    uint32_t sum = 0;
+    for (uint32_t w = 0; w < n; w++) sum += bank[w];
+    fun_printf("12 bank w0=%08x wLast=%08x sum=%08x\n",
+               (unsigned)bank[0], (unsigned)bank[n - 1], (unsigned)sum);
+}
+
 static void cmd_lpf(char **argv, int argc)
 {
     int32_t code;
@@ -598,6 +749,12 @@ static void run_command(char *line)
     else if (!fu_strcmp(argv[0], "probe")) cmd_probe(argv, argc);
     else if (!fu_strcmp(argv[0], "probeall")) cmd_probeall(argv, argc);
     else if (!fu_strcmp(argv[0], "peek")) cmd_peek(argv, argc);
+    else if (!fu_strcmp(argv[0], "phyparam")) cmd_phyparam(argv, argc);
+    else if (!fu_strcmp(argv[0], "phywakeup")) cmd_phywakeup(argv, argc);
+    else if (!fu_strcmp(argv[0], "phyreginit")) cmd_phyreginit(argv, argc);
+    else if (!fu_strcmp(argv[0], "phybbpll")) cmd_phybbpll(argv, argc);
+    else if (!fu_strcmp(argv[0], "ringtest")) cmd_ringtest(argv, argc);
+    else if (!fu_strcmp(argv[0], "snaptest")) cmd_snaptest(argv, argc);
     else if (!fu_strcmp(argv[0], "freq")) cmd_freq(argv, argc);
     else if (!fu_strcmp(argv[0], "xtal")) cmd_xtal(argv, argc);
     else if (!fu_strcmp(argv[0], "lpf")) cmd_lpf(argv, argc);

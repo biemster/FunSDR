@@ -1,0 +1,373 @@
+# FunSDR Architecture & Reverse-Engineering Notes
+
+**ESP32-S3 Wi-Fi radio as an SDR — LoRa + LTE, no ESP-IDF, on the ESP32fun SDK.**
+
+This document records everything decoded so far about the ESP32-S3 "dump engine" SDR
+path: the ROM trampoline structure, the closed PHY object model, the dump-engine
+register set, the bring-up sequences (working and hanging), and the open blockers.
+It is written so that an RX/TX SDR on the ESP32 can be rebuilt from scratch, and so
+the reverse-engineering state is not lost.
+
+Status legend: ✅ = verified on hardware · ⚠️ = partial / inferred · ❌ = blocked.
+
+---
+
+## 1. The core idea
+
+The ESP32-S3 Wi-Fi radio has a debug feature — the **"dump engine"** — that DMA-captures
+the receive I/Q stream from the ADC into an SRAM "bank", and (symmetrically) plays I/Q
+out of a bank through the DAC for transmit. ESPARGOS's `esp-sdr`, NoModem, and zsdr all
+drive this engine to build software radios on Espressif chips. FunSDR does the same but
+**without ESP-IDF**, on the bare-metal ESP32fun SDK, with a freestanding console shell.
+
+The catch that dominates this whole project: **the analog/PHY bring-up is closed-source.**
+Every working reference (ESPARGOS, NoModem, zsdr) runs on top of Espressif's `libphy`
+(`esp_phy_enable`), which initializes a C++-style PHY object, loads RF calibration from
+efuse, and powers the analog domain. The ROM exposes the engine and the PHY *methods*,
+but the object's initialization lives in the closed library. FunSDR reconstructs enough
+of it from ROM disassembly to get partway; the final gap is documented in §12.
+
+---
+
+## 2. Hardware platform
+
+- **Chip:** ESP32-S3 (Xtensa LX7 dual-core, 240 MHz), native USB-Serial-JTAG console.
+- **SDK:** ESP32fun (bare-metal, no IDF/RTOS). Builds with `xtensa-esp-elf-gcc 13.2.0`.
+- **Console:** USB-Serial-JTAG CDC (`/dev/ttyACM0`). `FUN_CONSOLE_USB=1` routes
+  `fun_putchar`/`fun_getchar` to ROM USB entry points. Note: miniterm sends **CRLF** on
+  Enter; the shell swallows the trailing `\n` (patch 0015).
+- **ROM data-access quirk (critical):** the ROM region `0x40000000..0x40060000` accepts
+  **only 32-bit aligned word loads**; *byte* loads bus-error (`LoadStoreError`). ROM code
+  *executes* fine (it's fetched, not data-loaded). The `peek` command was rewritten to
+  read aligned `uint32` words and emit bytes little-endian (patch 0016). DRAM/RAM has no
+  such restriction.
+
+---
+
+## 3. Build system
+
+Single Makefile wrapping `ESP32fun/tools/esp32fun.py`. Key defines (merge via
+`override DEFINES :=` so command-line `-D` wins):
+
+```
+FUN_CONSOLE_USB=1          USB-Serial-JTAG console
+SDR_BANK_ADDR=0x3fcd0000   dump-engine capture bank (64 KiB, "bank 2")
+LTE_SCAN_CAP_SAMPLES=1920  LTE PSS capture window (1.92 MS/s × 1 ms)
+```
+
+Build knobs (sdr.h): `FUNSDR_SDR_LOGS`, `FUNSDR_SDR_UNVERIFIED_ROM` (umbrella for the
+`FUNSDR_ROM_*` wrapper enables), `FUNSDR_SDR_RX_GAIN_FORCE`, `FUNSDR_SKIP_TUNE`,
+`FUNSDR_RX_FE_TXON`.
+
+Typical bench build:
+```sh
+make build DEFINES="FUNSDR_SDR_UNVERIFIED_ROM=0 FUNSDR_ROM_I2CMST_INIT=1 \
+                    FUNSDR_RX_FE_TXON=1 FUNSDR_SDR_RX_GAIN_FORCE=1"
+make flash-only PORT=/dev/ttyACM0     # esptool write_flash 0x0, no rebuild
+make monitor  PORT=/dev/ttyACM0
+```
+
+Linker budget (patched ESP32fun profile, §4): text ≈ 20 KB (IRAM), data+bss ≈ 45 KB
+(DRAM, limit 48 KB). `-nostdlib` — no libc; string/parse helpers are local `fu_*`.
+
+---
+
+## 4. Memory map (ESP32-S3, as used by FunSDR)
+
+| Region | Range | Notes |
+|---|---|---|
+| ROM | `0x40000000..0x40060000` | trampoline table + real PHY code (word-load only) |
+| IRAM | `0x403C8700..` (40 KB) | `.text` (fun code + asm kernels) |
+| **Capture bank** | `0x3fcd0000..0x3fce0000` (64 KB) | dump-engine "bank 2"; the SDR sample buffer |
+| ESP32fun DRAM | `0x3FCE2700..0x3FCEE700` (48 KB, patched) | `.data`/`.bss` |
+| Stack | `0x3FCEE700..0x3FCF0700` (8 KB) | ⚠️ **overlaps the PHY object — see below** |
+| PHY object | `0x3fcef3d4` | ROM-boot-created; **inside the stack window** |
+| phy_param_rom | `0x3fcef81c` | calibration table pointer (NULL until set) |
+| ROM data | `0x3fce0000..` ("bank 3") | other ROM globals: `0x3fcef84c`, `0x3fcef858` |
+
+**ESP32fun profile patch** (`esp32fun/targets/profiles.json`, esp32s3): stock `dram_length`
+was 20 KB; FunSDR's statics need ~45 KB, so it was raised to 49152 and the stack moved to
+`0x3FCEE700`. This was genuinely necessary — **but** it placed the stack window over the
+ROM-created PHY object (`0x3fcef3d4`). Current shallow call chains survive (the LTE scan's
+~3.5 KB peak still leaves ~1.3 KB margin), but this is a latent landmine: a deeper stack
+or a direct write would corrupt the PHY object. **Fix pending:** relocate DRAM/stack below
+`0x3fcef3d4`, or shrink statics. (See §12.)
+
+The four 64 KiB dump banks: `0x3fcb0000` (bit 0), `0x3fcc0000` (bit 1), `0x3fcd0000`
+(bit 2 = our capture bank), `0x3fce0000` (bit 3 = ROM data — do not use).
+
+---
+
+## 5. ROM reverse-engineering: the trampoline structure
+
+**Every `esp32s3.rom.ld` "function" address is a trampoline, not code.** The region
+`0x40005c58..0x4000642c` is a repeating 12-byte unit:
+
+```
+[literal: 4 bytes = real function address]
+[trampoline: 8 bytes]  =  91 ff ff  →  l32r a9, [literal]   (load real addr)
+                         a0 09 00  →  jx   a9               (indirect jump)
+```
+
+So calling a `rom.ld` symbol jumps to the real implementation in `0x4003xxxx`/`0x4005xxxx`.
+This mechanism is proven working in FunSDR: the console's `fun_printf` (ROM `0x400005d0`)
+runs through it.
+
+**Method to read a trampoline's target:** the literal is the 4 bytes immediately *before*
+the trampoline address. `peek <tramp_addr - 4> 4` gives the real address; then `peek` the
+real body and disassemble with the xtensa toolchain (assemble `.byte` dumps → `objdump -d`).
+
+### Key resolved addresses (real implementations)
+
+| rom.ld trampoline | real address | kind |
+|---|---|---|
+| `wifi_rf_phy_disable` `0x40005ac0` | `0x4003ad4c` | method (needs obj globals) |
+| `wifi_rf_phy_enable` `0x40005acc` | `0x4003ace0` | method — **globals `0x3fcef84c/858` are NULL → faults if called now** |
+| `rom_chip_i2c_readReg` `0x40005cd0` | `0x40035548` | method on PHY obj (`[obj+0x154/15c/160/168]`) |
+| `rom_pbus_xpd_rx_on` `0x40005e44` | `0x40035c2c` | method (`[obj+0x1AC](4,1,0)` etc.) |
+| `rom_i2cmst_reg_init` `0x40006000` | `0x400389f0` | **plain function** — 2 register RMWs (sets bits 0x400, 0x40) |
+| `rom_phy_bbpll_cal` `0x4000630c` | `0x40037348` | **plain function**, takes one `u32` (0→bit3, ≠0→bit2) |
+| `rom_phy_reg_init` `0x40006330` | `0x4003737c` | method |
+| `rom_phy_wakeup_init` `0x40006348` | `0x40037498` | method — reads `phy_param+0xd1/0xd2/0x1aa/0x1ba` |
+| `rom_phy_param_addr` `0x40006324` | `0x40037370` | **setter**: `*phy_param_rom = arg` |
+
+### The PHY object (at `0x3fcef3d4`)
+
+ROM-boot creates a C++-style object with a **populated method table** (all slots non-NULL):
+
+```
+[obj+0x000] = 0x3fcef3d8        (self-pointer)
+[obj+0x0C8] = 0x40038db4    [obj+0x154] = 0x40036d1c   [obj+0x1AC] = 0x40035acc
+[obj+0x0D4] = 0x400391c0    [obj+0x15C] = 0x40035494   [obj+0x208] = 0x40036230
+[obj+0x0F8] = 0x4003660c    [obj+0x160] = 0x400354bc   [obj+0x224] = 0x40055c7c
+[obj+0x114] = 0x400368c4    [obj+0x164] = 0x40055bb8*  [obj+0x230] = 0x400371f0
+[obj+0x168] = 0x40055bc0    [obj+0x194] = 0x40035880   [obj+0x238] = 0x4003726c
+[obj+0x250] = 0x400373fc    [obj+0x254] = 0x40037498 (= wakeup_init)
+```
+\* `[obj+0x164]` is a **stub that just `return 0`** — evidence that libphy *replaces* ROM
+stubs with real implementations at init.
+
+- **Enable flag** `[obj+0x846]` = 0 (PHY not "enabled").
+- **`phy_param_rom`** (`0x3fcef81c`) = NULL until `rom_phy_param_addr(&table)` sets it.
+  The wakeup/reginit methods dereference it → NULL crashes (this was bench crash #1:
+  `l8ui a13, [phy_param_rom], 0xd1` with a NULL table).
+- `wifi_rf_phy_enable`'s handle globals (`0x3fcef84c`, `0x3fcef858`) are NULL → it faults
+  if called before libphy populates them.
+
+**Conclusion:** the ROM gives us the object and its methods, but the object is only
+*half-initialized* — `phy_param` (calibration) and the handle globals are filled by the
+closed `esp_phy_enable`. This is the crux of §12.
+
+---
+
+## 6. Dump-engine register set (ESP32-S3)
+
+| Register | Address | Fields |
+|---|---|---|
+| `DUMP_CTRL_REG` | `0x60033d5c` | bit31 RUN · bit19 TRIGGER · bit18 DONE · bit17\|bit14 = circular (`0x24000`) · bit16 = 16 MS/s · bit15 = 40 MS/s · bits13:0 COUNT (≤ 16380) |
+| `DUMP_CONFIG_REG` (lane) | `0x60033d90` | RX I/Q = `0x000c2040` (four 6-bit lane selectors, sources 0..3) |
+| `DUMP_WRITE_INDEX_REG` | `0x60033d60` | write pointer; mask `0x3fff` (14-bit) |
+| `DAC_TRIG_REG` | `0x60033d64` | DAC-side mirror of CTRL (TX); DAC 80 MS/s = bit15 |
+| usage / bank-select | `0x600c101c` | one-hot bank grant to the engine (bits 0..3) |
+| `AGC_FORCE_REG` | `0x6001c02c` | gain force: index 31:24, force bit 23, calibrated max 14:8 |
+| FE force-TX | `0x60006000` bit 1 | front-end TX/RX select |
+| BBTOP LPF | chip-i2c block `0x67` host 0, regs 4/5 | I/Q low-pass cap codes, mask `0x3F` |
+
+`DUMP_CTRL_COUNT = GENMASK(13,0)` (confirmed against NoModem). The usage register is
+`SENSITIVE_INTERNAL_SRAM_USAGE_3_REG`; NoModem computes the capture-bank bit as
+`BIT(bank_index) << DUMP_USAGE_S` (bank 2 → bit 2 → value 4).
+
+---
+
+## 7. Bring-up sequences
+
+### 7.1 What works (verified)
+
+1. **Wi-Fi module clock** — FunSDR sets syscon `0x60026014` bit 6. ⚠️ Note: IDF's
+   `wifi_module_enable()` on S3 reduces to `periph_ll_wifi_module_enable_clk_clear_rst()`
+   = `SET_MASK(SYSTEM_WIFI_CLK_EN_REG, 0)` + `CLEAR_MASK(..., 0)` = **a no-op**
+   (`SYSTEM_WIFI_CLK_WIFI_EN_V = 0`, shift 0). So this write was never the missing piece;
+   the S3 Wi-Fi clock is otherwise always-on/controlled elsewhere.
+2. **chip-i2c master init** — `rom_i2cmst_reg_init` (plain function, `0x400389f0`). Safe
+   to call; enables analog block access.
+3. **PHY param registration** — `rom_phy_param_addr(&table)` sets `phy_param_rom`. A
+   1 KB zero-filled stand-in table is enough to get past the NULL derefs.
+4. **PHY wakeup / reginit / bbpllcal** — `rom_phy_wakeup_init`, `rom_phy_reg_init`,
+   `rom_phy_bbpll_cal`. After these, **the analog domain responds**: `probeall` reads
+   return non-zero (RFPLL cap2 = `0x18`, SDM lsb = `0x29`, LOSEL = `0x63`).
+5. **Tuning** — `freq <mhz>` synthesizes the LO via chip-i2c PLL writes; reports
+   "LO set to N MHz". (Mechanically working; seed values are zero until calibration
+   exists, so actual lock is unverified.)
+6. **Front end + AGC** — FE force-TX clear (`0x60006000`) and AGC gain force
+   (`0x6001c02c`) are now safe (the old "FE bus fault" was the double-`FUN_REG` bug,
+   fixed in patch 0014) and enabled via knobs.
+
+### 7.2 Snapshot capture sequence (NoModem `capture_locked`) — ❌ engine won't start
+
+```c
+words[0] = words[count-1] = SENTINEL;      // 0xa5a0055a
+gain_refresh();                             // AGC force
+saved = usage_read();
+ctrl = 0;  config = IQ (0xc2040);  usage = (saved & ~mask) | bank_bit;
+ctrl = RUN | rate_bits | count;             // arm
+ctrl |= TRIGGER;  ctrl;                     // trigger pulse
+wait DONE (bit18) with timeout;
+ctrl = 0;  usage = saved;                   // disarm
+```
+
+FunSDR's `snaptest` command runs this step-by-step **without** `ROM_ENTER_CRITICAL_PHY`
+(NoModem does not use it). **Result: steps through config fine, but the first `ctrl`
+write with RUN (`0x80000000`) stalls the bus** — no crash dump, console/USB dies. The
+engine will not start.
+
+### 7.3 Ring capture sequence (ESPARGOS S3) — ❌ same hang
+
+```c
+ctrl = 0;  config = IQ;
+ctrl = CIRCULAR (0x24000) | rate_bits;      // arm, NO RUN
+select_banks(saved, mask);                  // usage handoff
+ctrl |= RUN;                                // start
+w0 = write_index & mask;
+... rotate banks (0x3fcb0000/0x3fcc0000/0x3fcd0000) during run ...
+```
+
+Ring geometry: 3 banks × 64 KiB (`RING_BANK_BASE 0x3fcb0000`, stride `0x10000`),
+`RING_PAIRS 16384`. ESPARGOS starts with bank mask = 1 (bit 0) and rotates. FunSDR's
+`sdr_ring.c` started with bit 2 and a single RUN write — both differ, but `ringtest`
+shows **the circular RUN write hangs regardless** of PHY state, bank bit, or order.
+
+### 7.4 The reference bring-up we are missing
+
+NoModem `radio_up()` / zsdr `radio_up()` (both agree):
+
+```c
+esp_timer_init();                    // PLL tracking timer
+esp_wifi_bt_power_domain_on();       // power domain (⚠️ "no-op on S31" per zsdr; S3 unknown)
+wifi_module_enable();                // = no-op on S3 (§7.1)
+esp_phy_enable(PHY_MODEM_WIFI);      // *** CLOSED libphy ***
+phy_wifi_enable_set(1);              // *** CLOSED libphy ***
+// then esp_sdr_rx_prepare() → rx_front_end() before any capture
+```
+
+`esp_phy_enable` is the closed gap: it fills `phy_param` (RF calibration from efuse),
+populates the handle globals, and completes the RF/MAC/engine power state. Our ROM-method
+sequence covers the analog power-up but **not** the calibration or the final engine-enable
+state. Consistent with this, the wakeup method's channel-set fails gracefully
+(`set_chan error! 0`) against the zero table — the RF channel/ADC path is likely dead,
+which would stall the engine's DMA source on RUN.
+
+---
+
+## 8. chip-i2c analog access
+
+Analog blocks are reached through the chip-i2c master (`rom_chip_i2c_readReg/writeReg`,
+which are methods on the PHY object). `probe`/`probeall` scan (block, host, reg):
+
+- RFPLL: blocks `0x62`/`0x63` (cap codes, status), LO divider `0x65`.
+- BBTOP: block `0x67` (I/Q LPF cap codes).
+- Before PHY bring-up every read returns `0x00000000` (analog unpowered). After
+  `phyparam → phywakeup → phyreginit → phybbpll`, reads return live values (§7.1.4).
+
+`probeall` output is the quickest "is the analog alive" indicator.
+
+---
+
+## 9. Tuning / PLL
+
+`sdr_tune.c` synthesizes the LO from a target MHz: PLL = `mhz × 1200 kHz` with a 5/6
+divider path below 2210 MHz; fast-lock cache (4 slots); `sdr_pll_seed` reads the current
+RFPLL registers (0x62:1/2, 0x63:3/4/5) as an anchor. With a zero seed the synthesis is
+mechanically valid but the true calibration is missing — real lock verification is
+pending a working calibration table (§12).
+
+---
+
+## 10. Rate conversion & modem ports
+
+- **LoRa:** 4 MHz band (bw 4000 kHz), Fs = 4 MS/s. RX: ring/snapshot at 16 MS/s ÷ 4
+  (boxcar) → 4 MS/s I/Q → INFO19 decoder. TX: `rateconv_lora_tx16` ×4 zero-stuff + 64-tap
+  FIR → IQ10-packed words at 16 MS/s DAC. Chirp symbols 128 samples (SF7).
+- **LTE:** 1.92 MS/s grid. RX: 16 MS/s snapshot (16000 words) × 3/25 resampler (3-phase,
+  31-tap) → 1.92 MS/s. Time-domain PSS correlation (DRAM-budget-driven, no FFT domain).
+- Taps generated by `tools/gen_taps.py` → `resample_taps.h`, `lora_tx_taps.h`.
+- **LoRa port** (from LORA32): INFO19 codec, Hamming(7,4) header, CRC16-CCITT (0x1021),
+  streaming API `lora_rx_start/block/discontinuity/stats`.
+- **LTE port** (from NoModem): `cell_scan`, PSS/SSS/ZC detectors; `pci` widened to
+  `uint16_t` (full 0..503 range).
+
+All DSP kernels (`modem_fft.S`, `modem_vector.S`) are byte-identical ports of the
+references except section renames; the `deadbeef` reference vector reproduces in sim.
+
+---
+
+## 11. Console command reference
+
+```
+help / config            banner + active knob config
+probe <blk> <host> <reg> chip-i2c read one analog register
+probeall                 scan RFPLL/SDM/LOSEL across hosts 0..4
+peek <addr> <len>        hex-dump RAM/ROM (word loads; hex 0x prefixes OK)
+freq <mhz>               tune the LO
+xtlp / lpf / fastlock    crystal, I/Q LPF, fast-lock cache
+lora info|tx|rx|monitor  LoRa modem control
+lte s|scan <m1> [m2 [step_khz]] | lte c|cells   LTE cell scanner
+stats                    LO/corr/rx/capture/tx/timeout counters
+reboot                   fun_reset()
+phyparam                 register zero PHY-param table (experiment)
+phywakeup|phyreginit     run ROM PHY wakeup / reg-init methods (experiment)
+phybbpll [0|1]           run ROM BBPLL calibration (experiment)
+ringtest                 step-wise ring-start isolation (debug)
+snaptest [n]             step-wise snapshot capture, NoModem sequence (debug)
+```
+
+(`lte s`/`lte c` are the accepted subcommand spellings — the parser checks single chars;
+the help text's "scan"/"cells" is a known cosmetic mismatch.)
+
+---
+
+## 12. Open issues & next steps
+
+1. **❌ Dump engine will not start (the main blocker).** The RUN write stalls the bus in
+   both snapshot and ring modes, regardless of PHY state, bank bit, or write order. The
+   leading hypothesis: the engine's DMA source (ADC/RF path) is dead because the RF
+   channel was never set (`set_chan error! 0` against the zero calibration table), and/or
+   the MAC/engine power state libphy normally establishes is missing.
+   **Candidate directions:**
+   - (a) Reconstruct a *plausible* calibration table (decode which `phy_param` offsets the
+     methods actually read: `+0xd1`, `+0xd2`, `+0x1aa`, `+0x1ba`, …) instead of zeros.
+   - (b) Find and replicate `esp_wifi_bt_power_domain_on()` / any MAC-or-engine clock or
+     reset register the closed libphy touches (the S3 syscon WIFI_EN field is deprecated,
+     so the enable lives elsewhere — possibly a modem-clock or MAC test register).
+   - (c) Decode the `set_chan` path (locate the "set_chan error!" string in ROM, trace its
+     caller) to learn exactly what a valid channel-set requires.
+   - (d) Strategic fallback: a minimal IDF-based PHY-init shim (the user has ESP-IDF) that
+     calls `esp_phy_enable` then hands control to the bare-metal SDR — this breaks the
+     "no IDF" goal but would unblock capture immediately. **User decision needed.**
+
+2. **⚠️ PHY object / stack overlap.** `0x3fcef3d4` sits inside the patched stack window.
+   Relocate DRAM/stack below it (or shrink statics) to remove the landmine.
+
+3. **⚠️ Real PLL lock unverified.** Tuning is mechanically correct but seed/calibration is
+   zero; confirm lock once a calibration table exists.
+
+4. **TODO(hardware-validation)** markers (16 in-tree): DAC rate-bit inference
+   (`sdr_tx_fire16` bit16 = 16 MS/s), gain tables, LPF auto-select, etc.
+
+---
+
+## 13. Bench methodology (how the ROM was decoded)
+
+1. `peek <addr> <len>` dumps memory as words (word loads required for ROM).
+2. Convert hex dumps to `.byte` assembly, assemble with `xtensa-esp32s3-elf-as`,
+   disassemble with `objdump -d` (toolchain in `ESP32fun/.tools/xtensa-esp-13.2.0_20240530`).
+3. Crash frames → `xtensa-esp32s3-elf-addr2line -pfia -e build/esp32s3/firmware.elf <pcs>`
+   against the *exact* elf of the crashing build.
+4. Board attached to the dev node over native USB (`/dev/ttyACM0`); a pyserial helper
+   (`bench/console.py`) sends commands and captures until the `fun>` prompt returns.
+   A hung chip is recovered with `esptool --chip esp32s3 -p /dev/ttyACM0 run` (no manual
+   reset needed).
+
+---
+
+*Generated during the FunSDR bench sessions. Patch chain 0001→0018 applied in order on
+the user's tree; baseline tag `v0.1-baseline` = commit `4e2d500`.*
