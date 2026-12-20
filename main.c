@@ -540,12 +540,28 @@ static void cmd_peek(char **argv, int argc)
         return;
     }
     if (len == 0 || len > 4096) len = 4096;
-    const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)addr;
-    for (uint32_t i = 0; i < len; i++) {
-        if ((i % 16) == 0) fun_printf("%08x: ", (unsigned)(addr + i));
-        fun_printf("%02x ", p[i]);
-        if ((i % 16) == 15 || i == len - 1) fun_printf("\n");
+    /* Bench finding: byte loads from the 0x4000xxxx ROM region bus-error
+     * (LoadStoreError) while DRAM byte loads work — the ROM region appears
+     * to tolerate only 32-bit aligned accesses. Read aligned words, emit
+     * bytes little-endian. An unaligned start simply skips leading bytes of
+     * the first word (the whole word is read; harmless within the region). */
+    const uint32_t base = addr & ~3u;
+    const uint32_t skip = addr & 3u;
+    const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)base;
+    uint32_t emitted = 0, printed = 0;
+    for (uint32_t wi = 0; emitted < len; wi++) {
+        const uint32_t word = w[wi];
+        const uint32_t bstart = (wi == 0u) ? skip : 0u;
+        for (uint32_t b = bstart; b < 4u && emitted < len; b++) {
+            if (printed == 0u)
+                fun_printf("%08x: ", (unsigned)(base + 4u * wi));
+            fun_printf("%02x ", (unsigned)((word >> (8u * b)) & 0xffu));
+            printed++;
+            emitted++;
+            if (printed == 16u) { fun_printf("\n"); printed = 0u; }
+        }
     }
+    if (printed) fun_printf("\n");
 }
 
 static void cmd_lpf(char **argv, int argc)
