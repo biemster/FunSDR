@@ -41,21 +41,23 @@
  *   - components/soc/esp32s3/include/soc/syscon_reg.h:
  *       SYSTEM_WIFI_CLK_EN_REG = SYSCON_WIFI_CLK_EN_REG = SYSCON base (0x60026000) + 0x14
  *       SYSTEM_CORE_RST_EN_REG = SYSCON_WIFI_RST_EN_REG = base + 0x18
- *       Wi-Fi clock bits comment: "Mask for all Wifi clock bits, 6" -> bit 6
- *       (the Bluetooth analogy in the same file -- bits 11,16,17 -> BIT(11),
- *       BIT(16)|BIT(17) -- confirms the comment format); register default
- *       0xfffce030 has bit 6 CLEAR: Wi-Fi clock off until enabled.
+ *       Wi-Fi/BT common modem clock mask: SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M =
+ *       0x78078F (components/soc/esp32s3/.../syscon_reg.h). This is what
+ *       esp_phy_common_clock_enable() sets FIRST inside IDF's esp_phy_enable();
+ *       it clocks the WDEV (Wi-Fi MAC) block at 0x60033xxx where the dump
+ *       engine lives. An earlier guess here used bit 6 from the IDF "Mask for
+ *       all Wifi clock bits, 6" comment, but SYSTEM_WIFI_CLK_WIFI_EN is 0x0 on
+ *       S3 (the field was removed) -- bit 6 is NOT a Wi-Fi clock bit, so the
+ *       modem clocks were never enabled and the dump engine's RUN write
+ *       bus-stalled (WDEV unclocked, MAC<->BB handshake never completes).
+ *       Register default 0xfffce030 leaves the 0x78078F bits clear.
  *       Reset bits: WIFIBB=BIT(0), FE=BIT(1), WIFIMAC=BIT(2); default 0x0.
  *   - zsdr (esp-sdr-zephyr) CONFIG_ZSDR_PHY_ONLY radio_up() calls exactly
  *     this before esp_phy_enable() -- the same vendor sequence NoModem got
- *     from the IDF wifi driver.
- * TODO(hardware-validation): bit 6 is derived from the IDF comment + the
- * register default; if the radio stays deaf after this, also try pulsing the
- * module resets (set/clear WIFIBB|FE|WIFIMAC in the RST register after the
- * clock enable, per periph_ll_reset()). */
+ *     from the IDF wifi driver. */
 #define SDR_SYSCON_WIFI_CLK_EN_REG  FUN_REG(0x60026014u)
 #define SDR_SYSCON_WIFI_RST_EN_REG  FUN_REG(0x60026018u)
-#define SDR_WIFI_CLK_BIT            (1u << 6)
+#define SDR_WIFI_CLK_MASK           0x78078Fu  /* SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M */
 #define SDR_WIFI_RST_MASK           0x7u   /* WIFIBB | FE | WIFIMAC */
 
 /* ---- Conditional logging (default off; -DFUNSDR_SDR_LOGS=1 to enable) ---- */

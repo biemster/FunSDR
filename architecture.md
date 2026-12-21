@@ -325,27 +325,105 @@ the help text's "scan"/"cells" is a known cosmetic mismatch.)
 
 ---
 
-## 12. Open issues & next steps
+## 12. libphy reverse-engineering (the calibration / init gap)
 
-1. **❌ Dump engine will not start (the main blocker).** The RUN write stalls the bus in
-   both snapshot and ring modes, regardless of PHY state, bank bit, or write order. The
-   leading hypothesis: the engine's DMA source (ADC/RF path) is dead because the RF
-   channel was never set (`set_chan error! 0` against the zero calibration table), and/or
-   the MAC/engine power state libphy normally establishes is missing.
-   **Candidate directions:**
-   - (a) Reconstruct a *plausible* calibration table (decode which `phy_param` offsets the
-     methods actually read: `+0xd1`, `+0xd2`, `+0x1aa`, `+0x1ba`, …) instead of zeros.
-   - (b) Find and replicate `esp_wifi_bt_power_domain_on()` / any MAC-or-engine clock or
-     reset register the closed libphy touches (the S3 syscon WIFI_EN field is deprecated,
-     so the enable lives elsewhere — possibly a modem-clock or MAC test register).
-   - (c) Decode the `set_chan` path (locate the "set_chan error!" string in ROM, trace its
-     caller) to learn exactly what a valid channel-set requires.
-   - (d) Strategic fallback: a minimal IDF-based PHY-init shim (the user has ESP-IDF) that
-     calls `esp_phy_enable` then hands control to the bare-metal SDR — this breaks the
-     "no IDF" goal but would unblock capture immediately. **User decision needed.**
+The closed gap (§7.4) is Espressif's `libphy`. It is **obtainable and analysable**:
 
-2. **⚠️ PHY object / stack overlap.** `0x3fcef3d4` sits inside the patched stack window.
-   Relocate DRAM/stack below it (or shrink statics) to remove the landmine.
+- **Source:** `espressif/esp-phy-lib` (the `components/esp_phy/lib` submodule of IDF).
+  `esp32s3/libphy.a` (~236 KB archive, 22 objects, **~46 KB of code**). Downloaded at the
+  exact submodule SHA used by IDF v5.1.2 (matches the user's `esp-13.2.0_20230928`
+  toolchain era). Disassembles cleanly with the xtensa toolchain.
+- **The init flow is OPEN SOURCE** — IDF `components/esp_phy/src/phy_init.c` (1120 lines):
+
+```c
+void esp_phy_enable(modem) {
+    esp_phy_common_clock_enable();            // -> wifi_bt_common_module_enable()
+    if (!calibrated) esp_phy_load_cal_and_init();   // first enable
+    else             phy_wakeup_init();
+    phy_track_pll_init();                     // S3+
+}
+void esp_phy_load_cal_and_init(void) {
+    init_data = esp_phy_get_init_data();      // 128-byte defaults (params[128])
+    esp_phy_load_cal_data_from_nvs(cal_data); // or PHY_RF_CAL_FULL
+    esp_efuse_mac_get_default(sta_mac);
+    register_chipv7_phy(init_data, cal_data, PHY_RF_CAL_FULL);  // <-- THE libphy call
+}
+```
+
+- **`register_chipv7_phy` is exported from libphy** (`phy_init.o`, global `T`). With
+  `PHY_RF_CAL_FULL` and a **blank** `cal_data`, libphy performs full efuse calibration and
+  fills `phy_param` itself. `g_phyFuns` (a libphy-internal function table, bss in
+  `phy_init.o`) is filled by libphy at init.
+- **Calibration is chip-specific** (derived from efuse at runtime) — there is **no static
+  table to lift**; libphy computes it. `esp_phy_calibration_data_t` =
+  `version[4] + mac[6] + opaque[1894]`; the wakeup method reads offsets `0xd1/0xd2/0x1aa/0x1ba`
+  inside that opaque region — consistent with `phy_param_rom` pointing at a calibration
+  structure, not the 128-byte init_data.
+- **Power-domain sequence** (open source, `esp_wifi_bt_power_domain_on`): release
+  `RTC_CNTL_DIG_PWC_REG`/`RTC_CNTL_DIG_ISO_REG` WiFi force-down/force-iso, and **pulse the
+  modem reset** via `SYSCON_WIFI_RST_EN_REG` (`MODEM_RESET_FIELD_WHEN_PU`). FunSDR's
+  `modemreset` command pulses the reset (WIFIBB|FE|WIFIMAC, bits 0..2 of `0x60026018`);
+  **tested — it does not unstick the engine**, so the gap is deeper (calibration and/or the
+  common clock / RTC power-domain release).
+- libphy external deps (121 undefined symbols): mostly PHY-internal + libgcc math
+  (`__divdf3`, `memcpy`…) + a few system hooks — notably `esp_recover_efuse_data`,
+  `phy_enter_critical`/`phy_exit_critical`, and BT-calibration functions (`bt_*`, only for
+  BT mode).
+
+**Implication:** continuing to peel the ROM alone cannot supply the calibration (it lives in
+libphy + efuse). The robust path is to **link `libphy.a` into the FunSDR build and call
+`register_chipv7_phy` (or replicate `esp_phy_enable`)**, providing: efuse-read stub
+(`esp_recover_efuse_data`), critical-section stubs, flash-resident text (libphy's ~46 KB
+exceeds the 40 KB IRAM), and blank cal_data for full calibration. This uses the vendor PHY
+*blob* but not the IDF framework/RTOS.
+
+## 12b. Open issues & next steps
+
+1. **✅ Dump-engine stall ROOT-CAUSED (fix applied, pending bench confirmation): missing
+   Wi-Fi/BT common modem clock.** `0x60033xxx` is the **WDEV (Wi-Fi MAC)** block; its digital
+   clocks are gated by `SYSCON_WIFI_CLK_EN_REG` (0x60026014) via
+   **`SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M = 0x78078F`** — **clear at reset and never set by
+   FunSDR** (the old "bit 6" is not a Wi-Fi clock bit; `SYSTEM_WIFI_CLK_WIFI_EN` is 0x0 on
+   S3). Writes *without* RUN succeed (the register file answers); RUN engages the MAC↔BB
+   sample handshake, which never completes with BB/FE unclocked → the engine holds the bus →
+   the CPU stalls with no exception. **Fix: `0x60026014 |= 0x78078F` before any WDEV/BB/MAC
+   access** (= IDF `esp_phy_common_clock_enable()`, the first step of `esp_phy_enable`).
+   Applied in `sdr_wifi_module_enable` (`SDR_WIFI_CLK_MASK`). Calibration is second-order
+   (it decides whether captured I/Q is meaningful, not whether RUN stalls).
+   Full analysis + minimal init sequence + C sketch: **`libphy-re/CALIBRATION_SPEC.md`**
+   (739 lines, every claim cited to `phyobj/*.disr` + IDF soc headers).
+
+   **Two implementation paths (CALIBRATION_SPEC §4):**
+   - **Option A (recommended):** link `libphy.a` + `register_chipv7_phy(init_data|NULL,
+     cal_buf[1912], 0)` — computes the real per-die calibration at runtime (efuse BLK10 +
+     rf_init + bb_init, ending in the first successful `chip_v7_set_chan`). Stubs needed:
+     `ets_delay_us`, `phy_printf` (no-op), `phy_enter/exit_critical` (no-op), memcpy/memset,
+     libgcc doubles. `esp_recover_efuse_data` + all `ram_*` come from libphy itself.
+   - **Option B (no libphy at runtime):** boot once with Option A, capture `phy_param`
+     (0x2a8 B) + the 41 bytes at `+0x2a8`, bake them in, replay at boot via
+     `rom_phy_param_addr` + `rom_phy_wakeup_init` + `rom_phy_reg_init` + `rom_phy_bbpll_cal(0)`
+     + manual RFPLL chip-i2c writes. Die-specific (degraded RX on the same chip).
+
+   **Bench test order (CALIBRATION_SPEC §5.4):** (1) `0x78078F` alone → snaptest — if RUN no
+   longer stalls, the stall is closed (expect garbage I/Q until step 2); (2) Option A libphy
+   init → live I/Q; (3) if RUN *still* stalls → check `0x6000E040` bit24
+   (`I2C_MST_BBPLL_CAL_DONE`) + BBPLL/RFPLL clocks + `ROM_SET_RXCLK_EN(1)` before RUN.
+
+   **set_chan / RFPLL calibration (CALIBRATION_SPEC §2):** `set_rfpll_freq` programs the SDM
+   (block 0x63 regs 3/4/5 + reg7=0, reg0=23), pulses cal (0x62: reg0=6, reg5 0→1, reg0=6),
+   then polls chip-i2c (0x62, host 1, reg 7) != 0, 100×20 µs — timeout prints
+   "error: pll_cal exceeds 2ms!!!" (the ROM wakeup's "set_chan error! 0" is its equivalent).
+   The bench's `RFPLL stat = 0x00` is that status register; **nothing in the ROM
+   wakeup/reginit path ever triggers RFPLL calibration — it only happens inside set_chan.**
+   The host argument to chip-i2c read/write is IGNORED (host is derived from the block,
+   mask 0x227). `phy_param[0xd1]/[0xd2]` = BBPLL block 0x66 regs 9/10 (cached by libphy's
+   `i2c_bbpll_set` in rf_init) — the two bytes the ROM wakeup restores.
+
+2. **⚠️ PHY object / stack overlap — now critical.** `0x3fcef3d4` (the ROM PHY function-table
+   object) sits inside the patched stack window. With libphy linked (Option A), `g_phyFuns`
+   points *at this object* and the live method table is dispatched through it — a stack
+   overwrite there now corrupts running PHY code. Relocate DRAM/stack below `0x3fcef3d4`
+   (or shrink statics) before relying on Option A. (CALIBRATION_SPEC §4 linking notes.)
 
 3. **⚠️ Real PLL lock unverified.** Tuning is mechanically correct but seed/calibration is
    zero; confirm lock once a calibration table exists.

@@ -130,7 +130,7 @@ static void sdr_phy_tables_init(void)
  * likewise leave the module resets alone (power-on default: not in reset). */
 static void sdr_wifi_module_enable(void)
 {
-    SDR_SYSCON_WIFI_CLK_EN_REG |= SDR_WIFI_CLK_BIT;
+    SDR_SYSCON_WIFI_CLK_EN_REG |= SDR_WIFI_CLK_MASK;
 }
 
 static int sdr_radio_up(void)

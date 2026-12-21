@@ -192,6 +192,7 @@ static void shell_print_help(void)
         "phybbpll [0|1]        run ROM BBPLL calibration (experiment)\n"
         "ringtest              step-wise ring-start crash isolation (debug)\n"
         "snaptest [n]          step-wise snapshot capture, NoModem sequence\n"
+        "modemreset            pulse modem reset (IDF power-domain step)\n"
         "freq <mhz>            set LO frequency (700..2600)\n"
         "xtal <ppb>            crystal correction, ppb (-200..200)\n"
         "lpf <code|-1>         RX analog LPF code (0 widest..63 narrowest)\n"
@@ -715,6 +716,25 @@ static void cmd_snaptest(char **argv, int argc)
                (unsigned)bank[0], (unsigned)bank[n - 1], (unsigned)sum);
 }
 
+/* ---- Bench: modem reset pulse (from IDF esp_wifi_bt_power_domain_on) -------
+ * phy_init.c pulses the modem reset on power-up:
+ *   SET_PERI_REG_MASK(SYSCON_WIFI_RST_EN_REG, MODEM_RESET_FIELD_WHEN_PU);
+ *   CLEAR_PERI_REG_MASK(SYSCON_WIFI_RST_EN_REG, MODEM_RESET_FIELD_WHEN_PU);
+ * SYSCON_WIFI_RST_EN_REG = 0x60026018; WIFIBB=bit0, FE=bit1, WIFIMAC=bit2.
+ * If the MAC/modem is held in reset, the dump engine (a MAC feature) cannot
+ * start — this tests whether pulsing it unsticks the RUN write. */
+static void cmd_modemreset(char **argv, int argc)
+{
+    (void)argv; (void)argc;
+    volatile uint32_t *rst = (volatile uint32_t *)0x60026018u;
+    const uint32_t saved = *rst;
+    fun_printf("modemreset: rst=0x%08x -> assert WIFIBB|FE|WIFIMAC\n", (unsigned)saved);
+    *rst = saved | 0x7u;
+    for (volatile uint32_t d = 0; d < 2000u; d++) { /* hold reset briefly */ }
+    *rst = saved & ~0x7u;
+    fun_printf("modemreset: released, rst=0x%08x\n", (unsigned)*rst);
+}
+
 static void cmd_lpf(char **argv, int argc)
 {
     int32_t code;
@@ -755,6 +775,7 @@ static void run_command(char *line)
     else if (!fu_strcmp(argv[0], "phybbpll")) cmd_phybbpll(argv, argc);
     else if (!fu_strcmp(argv[0], "ringtest")) cmd_ringtest(argv, argc);
     else if (!fu_strcmp(argv[0], "snaptest")) cmd_snaptest(argv, argc);
+    else if (!fu_strcmp(argv[0], "modemreset")) cmd_modemreset(argv, argc);
     else if (!fu_strcmp(argv[0], "freq")) cmd_freq(argv, argc);
     else if (!fu_strcmp(argv[0], "xtal")) cmd_xtal(argv, argc);
     else if (!fu_strcmp(argv[0], "lpf")) cmd_lpf(argv, argc);
