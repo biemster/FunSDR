@@ -379,7 +379,7 @@ exceeds the 40 KB IRAM), and blank cal_data for full calibration. This uses the 
 
 ## 12b. Open issues & next steps
 
-1. **✅ Dump-engine stall ROOT-CAUSED (fix applied, pending bench confirmation): missing
+1. **✅ Dump-engine stall ROOT-CAUSED + bench-confirmed (engine RUN survives): missing
    Wi-Fi/BT common modem clock.** `0x60033xxx` is the **WDEV (Wi-Fi MAC)** block; its digital
    clocks are gated by `SYSCON_WIFI_CLK_EN_REG` (0x60026014) via
    **`SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M = 0x78078F`** — **clear at reset and never set by
@@ -430,6 +430,91 @@ exceeds the 40 KB IRAM), and blank cal_data for full calibration. This uses the 
 
 4. **TODO(hardware-validation)** markers (16 in-tree): DAC rate-bit inference
    (`sdr_tx_fire16` bit16 = 16 MS/s), gain tables, LPF auto-select, etc.
+
+## 12c. PHY-init hang deep-dive (the Option A blocker)
+
+With the modem clock fixed (§12b), the dump engine's RUN write no longer stalls — but capturing
+meaningful I/Q still needs a calibrated RF path, i.e. `register_chipv7_phy` (Option A) or a
+replayed calibration table (Option B). **`register_chipv7_phy` hangs silently bare-metal** (no
+panic, no libphy `phy_printf` output — it prints nothing before the stall; the USB-Serial-JTAG
+wedges, requiring a physical reset). This is the current primary blocker. Option B's one-time
+capture boot is unavailable (no ESP-IDF on the dev node or the workstation), so Option A is the
+only route to a calibrated path.
+
+### Exhaustively ruled out (all verified on hardware via the `phytest` firmware)
+
+| layer | test | result |
+|---|---|---|
+| efuse BLK10 read | `peek 0x6000715C` | reads (all zeros, stock chip) |
+| analog bring-up first | `bringup → phyinit` | still hangs |
+| every analog reg **read** | `analogscan` (22 regs: `0x6000Exxx`, FE `0x60006110`, BB `0x6001Cxxx`, …) | all readable |
+| every analog reg **write** | `wrscan` (same 22) | all writable |
+| chip-i2c **read** | `probe` blocks 0x62/63/65/66/68/69/6a/6b | all respond |
+| chip-i2c **write** | `ci2cwr` (timeout-protected) | busy clears (13 spins) |
+| method table | `romfuncs` | valid ROM pointers @ `0x3fcef3d8` |
+| `ets_delay_us` stub | ROM ELF symbol | real `__call_ets_delay_us` @ `0x40000600` |
+| `rc_cal` loops | disassembly | bounded (xtensa hw `loop` counters) |
+| mode value | mode 0 vs 2 | both hang |
+
+Every layer libphy touches works when exercised directly, yet the call itself still hangs. So the
+stall is a **ROM method dispatch that loops only under libphy's calling context**, or a **libphy
+poll waiting on a hardware state** bare-metal never sets — not an externally-pokeable register/bus.
+
+### Method table (ROM PHY object @ `0x3fcef3d4`, dumped via `romdump`)
+
+Key slots `rf_init`/`bb_init` dispatch through (offset → ROM fn): `0x004 rom_enable_agc`,
+`0x0a0 rom_i2cmst_reg_init`, `0x0b0 rom_bb_reg_init`, `0x0bc rom_force_txon`, `0x0c4
+rom_set_rx_comp`, `0x0cc rom_write_chan_freq`, `0x110 rom_write_txrate_power_offset`, `0x1d8
+rom_open_i2c_xpd`, `0x248 rom_phy_reg_init`, `0x254 rom_phy_i2c_init1`. libphy patches 27 slots
+with its `ram_*` impls at runtime; the rest stay ROM — full list in `libphy-re/ROMFUNC_TABLE.md`.
+
+### RE artifacts (`libphy-re/`)
+
+- `CALIBRATION_SPEC.md` (739 lines) — full PHY-init/calibration RE, every claim cited.
+- `esp32s3_rev0_rom.elf` — the S3 boot ROM ELF (symbols + disassembly for all ROM methods).
+- `register_chipv7_phy.dis` (183 ln), `rf_init.dis` (113), `bb_init.dis` (123),
+  `register_chipv7_phy_init_param.dis` (122) — exact libphy disassembly.
+- `method_table_dump.txt` — the 168-entry ROM method table.
+- `OPTIONB_CAPTURE.md` + `idf-capture/` — the (currently unusable, no-IDF) Option B capture kit.
+- `phytest/` — the bench test firmware (links `libphy.a`): commands `clk`, `phyinit`, `snap`,
+  `bringup`, `peek`, `probe`, `stat`, `romfuncs`, `analogscan`, `wrscan`, `ci2cwr`, `romdump`.
+
+### Recommended next probe (turn the silent hang into a traced one)
+
+`register_chipv7_phy` is only 183 disassembly lines. Reconstruct it from `register_chipv7_phy.dis`
+into an instrumented `.c`/`.S` with `fun_printf` markers between each major phase (efuse →
+rf_init → bb_init → bbpll_cal → …), link it **in place of** libphy's symbol (we cannot edit
+printfs into the closed `libphy.a`), and run: the last marker before the hang localizes the stall.
+Repeat for `rf_init`/`bb_init` if needed. This is the highest-value Option A follow-up.
+
+---
+
+## 12d. Manual RFPLL programming (Option C — bench-verified, WORKING)
+
+With the libphy calibration path walled (§12c), the RF frequency synthesizer was
+reimplemented directly over the ROM chip-i2c bridge — **no libphy, no IDF** — and
+**bench-verified locking the PLL**:
+
+- **Vendor SDM synthesis** (decoded from libphy `phy_rfpll`, `OPTIONB_CAPTURE.md`
+  §3.3): `X = 500·mhz + 32·ofs − 32·D` (D = sel·3000; sel=0 → 120000), base-256
+  digits with **32-bit wraparound** (the 2.4 GHz band runs negative). 2412 MHz →
+  **`EB AB 2E`**. Byte order (bench-corrected): **reg3 = MSB (q0), reg5 = LSB** —
+  the opposite of the old `sdr_pll_write()` seed-delta guess.
+- **Sequence** (E6–E8): pre-writes `(0x62,11)←6`, `(0x62,2)←7` → SDM latch
+  `(0x63,0)←0x07`, regs 3/4/5, `(0x63,0)←0x17` → cal trigger `(0x62,0)←6,5,5,6` →
+  poll `(0x62,7) != 0` (≤100×20 µs).
+- **Bench result** (`phytest` `rfpll 2412`): SDM `EB AB 2E`, `cal_done=1`
+  (`reg7=04`), **PLL locked** (`reg12` bits 3:2 = 0). VCO cap search omitted —
+  not needed for the 2412 MHz lock.
+
+Integrated into FunSDR as **`sdr_rfpll_program(mhz)`** (`sdr_tune.c`; defines
+`SDR_RFPLL_CALTRIG/CALDONE/PREW11_REG` in `sdr_regs.h`). It supersedes the
+seed-delta synthesis in `sdr_pll_write()` (wrong byte order, no cal trigger).
+**Limitation:** `X = 500·mhz` is the direct-LO form (≥2210 MHz, the 2.4 GHz band);
+the 5/6-divided LO plan (<2210 MHz) needs `X = 600·mhz` (= `fpll_khz/2`) — wire
+the divider plan in before sub-GHz use. **Not yet wired into `sdr_tune()`** (that
+changes default tuning; do it after a bench tune sweep). The dump-engine BB/ADC
+sample-enable gate (§12c) still blocks capture even with the PLL locked.
 
 ---
 

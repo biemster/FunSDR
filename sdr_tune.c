@@ -315,3 +315,66 @@ void sdr_tune(void)
     /* logs off: the plan above still drives the tuning; nothing to report */
 #endif
 }
+
+/* ---- Bench-verified manual RFPLL programming (Option C) ----------------------
+ * The vendor's exact fractional-N synthesis, decoded from libphy's phy_rfpll
+ * (libphy-re/OPTIONB_CAPTURE.md §3.3) and bench-verified on the S3: `rfpll 2412`
+ * wrote SDM EB AB 2E, the cal trigger completed (0x62:7 != 0) and the PLL locked
+ * (status bits 3:2 == 0) using nothing but the ROM chip-i2c bridge — no libphy.
+ *
+ * This supersedes the seed-delta guess in sdr_pll_write() above, which had the
+ * SDM byte order backwards (LSB->reg3 / MSB->reg5) and never triggered RFPLL
+ * cal. Bench-corrected byte order: reg3 = MSB (integer byte q0), reg5 = LSB.
+ *
+ * mhz is the target LO frequency; for the 5/6-divided LO plan (<2210 MHz) the
+ * caller folds the plan in exactly as sdr_tune() does. The VCO cap search is
+ * intentionally omitted — the bench lock at 2412 MHz did not require it
+ * (degraded margin far from the seed channel is the known trade-off;
+ * OPTIONB_CAPTURE §3.3 E10).
+ */
+static void sdr_rfpll_sdm(uint32_t mhz, uint8_t b[3])
+{
+    const int d = 40 * 3000;                      /* sel=0 -> D = 120000 */
+    int32_t x = (int32_t)(500u * mhz) - 32 * d;   /* ofs = 0 */
+    int32_t q0 = x / d;
+    b[0] = (uint8_t)q0;
+    int32_t a8 = (int32_t)((uint32_t)(x - (q0 & 0xff) * d) << 8);
+    int32_t q1 = a8 / d;
+    b[1] = (uint8_t)q1;
+    int32_t q2 = (int32_t)((uint32_t)(a8 - (q1 & 0xff) * d) << 8) / d;
+    b[2] = (uint8_t)q2;
+}
+
+bool sdr_rfpll_program(uint32_t mhz)
+{
+    uint8_t b[3];
+    sdr_rfpll_sdm(mhz, b);
+    ROM_ENTER_CRITICAL_PHY();
+    /* Pre-writes (E6): (0x62,11)<-6, (0x62,2)<-7. */
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_PREW11_REG, 6u);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_CAP2_REG, 7u);
+    /* SDM write with the vendor latch pair (E7): reg3=MSB, reg4, reg5=LSB. */
+    ROM_CHIP_I2C_WRITEREG(SDR_RFSDM_BLOCK, SDR_I2C_HOST, SDR_RFSDM_LATCH_REG,
+                          SDR_RFSDM_LATCH_WR);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFSDM_BLOCK, SDR_I2C_HOST, SDR_RFSDM_REG_LSB, b[0]);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFSDM_BLOCK, SDR_I2C_HOST, SDR_RFSDM_REG_MID, b[1]);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFSDM_BLOCK, SDR_I2C_HOST, SDR_RFSDM_REG_MSB, b[2]);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFSDM_BLOCK, SDR_I2C_HOST, SDR_RFSDM_LATCH_REG,
+                          SDR_RFSDM_LATCH_RD);
+    /* Cal trigger (C1): reg0 <- 6,5,5,6. */
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_CALTRIG_REG, 6u);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_CALTRIG_REG, 5u);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_CALTRIG_REG, 5u);
+    ROM_CHIP_I2C_WRITEREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST, SDR_RFPLL_CALTRIG_REG, 6u);
+    /* Poll cal-done (E8): (0x62,7) != 0, up to 100 x 20us. */
+    bool cal = false;
+    for (int i = 0; i < 100; i++) {
+        if (ROM_CHIP_I2C_READREG(SDR_RFPLL_BLOCK, SDR_I2C_HOST,
+                                 SDR_RFPLL_CALDONE_REG)) { cal = true; break; }
+        sdr_busy_wait_us(20);
+    }
+    ROM_EXIT_CRITICAL_PHY();
+    SDR_LOGI("rfpll_program %u MHz: SDM=%02X %02X %02X cal=%d\n",
+             (unsigned)mhz, b[0], b[1], b[2], (int)cal);
+    return cal;
+}

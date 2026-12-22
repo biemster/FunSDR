@@ -170,6 +170,9 @@
 #define SDR_RFPLL_CAP2_REG    2u
 #define SDR_RFPLL_STATUS_REG  12u
 #define SDR_RFPLL_STATUS_VCO  0x0cu
+#define SDR_RFPLL_CALTRIG_REG 0u   /* RFPLL cal trigger (OPTIONB_CAPTURE C1: reg0 <- 6,5,5,6) */
+#define SDR_RFPLL_CALDONE_REG 7u   /* RFPLL cal-done status (!=0 = cal complete, E8) */
+#define SDR_RFPLL_PREW11_REG  11u  /* set_rfpll_freq pre-write: <-6 before SDM (E6) */
 
 #define SDR_RFSDM_BLOCK     0x63u
 #define SDR_RFSDM_LATCH_REG 0u
@@ -286,6 +289,10 @@ int  sdr_pll_fast_restore(uint32_t mhz);
 void sdr_pll_prof_save(uint32_t mhz);
 /* Seed the PLL model from the analog state the ROM PHY init left behind. */
 void sdr_pll_seed(void);
+/* Bench-verified manual RFPLL programming (Option C): the vendor's exact
+ * fractional-N synthesis + cal trigger + cal-done poll over the ROM chip-i2c
+ * bridge only (no libphy). Returns true if RFPLL cal completed. sdr_tune.c. */
+bool sdr_rfpll_program(uint32_t mhz);
 
 /* ---- sdr_rx.c: receive front end ------------------------------------------- */
 
