@@ -74,6 +74,33 @@ flash-only:
 	"$(VENV_PY)" -m esptool --chip $(CHIP) --port "$(PORT)" --baud $(BAUD) \
 	    write_flash 0x0 "$(PROJECT)/build/$(CHIP)/firmware.bin"
 
+# ---------------------------------------------------------------------------
+# Standalone capture probe — tools/funsdr-phy-probe.c
+#
+# A minimal, self-contained ESP32fun firmware (its own main()) reproducing the
+# "dump engine RUNs but captures zero samples" bug, with the suspected missing
+# bring-up bits documented as MB-1..MB-7 in its header. It is NOT part of the
+# FunSDR image (which has its own main()), so it builds as its own image:
+#   make probe                 -> build/probe/build/esp32s3/firmware.bin
+#   make flash-probe PORT=...  -> rebuild + flash it
+# Uses the same ESP32FUN toolchain as `make build` (override ESP32FUN=... if
+# your ESP32fun checkout is not at ../ESP32fun).
+# ---------------------------------------------------------------------------
+PROBE_SRC := $(MAKEFILE_DIR)/tools/funsdr-phy-probe.c
+PROBE_DIR := $(MAKEFILE_DIR)/build/probe
+
+.PHONY: probe flash-probe
+probe:
+	@rm -rf $(PROBE_DIR) && mkdir -p $(PROBE_DIR)
+	@cp $(PROBE_SRC) $(PROBE_DIR)/main.c
+	"$(or $(PYTHON),python3)" "$(ESP32FUN)/tools/esp32fun.py" build --chip $(CHIP) \
+	    --project $(PROBE_DIR) -DFUN_CONSOLE_USB=1
+	@echo "probe image: $(PROBE_DIR)/build/$(CHIP)/firmware.bin"
+
+flash-probe: probe
+	"$(VENV_PY)" -m esptool --chip $(CHIP) --port "$(PORT)" --baud $(BAUD) \
+	    write_flash 0x0 "$(PROBE_DIR)/build/$(CHIP)/firmware.bin"
+
 # Everything below is provided by ESP32fun's make frontend:
 # all/build/clean/size/flash/ram/monitor/doctor/targets.
 include $(ESP32FUN)/esp32fun/esp32fun.mk
