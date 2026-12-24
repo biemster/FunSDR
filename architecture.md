@@ -518,6 +518,74 @@ sample-enable gate (§12c) still blocks capture even with the PLL locked.
 
 ---
 
+## 12e. The capture gate: dump engine gets zero samples (open blocker) + LORA32 lead
+
+Even with the **full `register_chipv7_phy` reconstruction running end-to-end**
+(`phyrecon`: rf_init → bb_init → post-init tail → get_temp_init), the manual
+RFPLL locked, and the BBPLL bias programmed, the dump engine still captures
+**zero samples** (`done=0`, the SRAM bank stays 100% sentinel `0xa5a0055a`).
+The engine RUNs (clock fix §12) but the BB/ADC never feeds it.
+
+**Ruled out as the gate (each tested):** PHY-init completeness (full
+reconstruction runs; still `done=0`); BBPLL bias (block 0x66 regs 9/10
+programmed via direct chip-i2c; still `done=0`); RFPLL lock (locks clean,
+status 0; still `done=0`). Note: after phyrecon the PLL reads status=2 /
+above-window — `chip_v7_set_chan` disturbs the LO plan; secondary, but a usable
+SDR needs it fixed.
+
+**Hangs mapped along the way** (bare-metal, no IDF): rf_init slots 0x13c/0x22c
+(`ram_fe_i2c_reg_renew` — the ROM trampoline 0x400062dc works where the libphy
+ram_ version hangs); bb_init `set_rx_gain_table` (internal hang); and
+`i2c_bbpll_set`'s conditional BBPLL **reg5** write (a trigger reg that leaves
+block 0x66 unresponsive mid-transaction; skipped via `phy_param[0x2A6]=1`).
+
+**The lead — LORA32's working S3 `capture()`**
+(`LORA32-main/main/targets/esp32s3/receiver.c`). Its engine config matches
+FunSDR's on CONFIG (0xC2040), DONE (bit 18) and TRIGGER (bit 19), but differs
+on **CTRL**: FunSDR's snap sets **bit 16 (the 16 MS/s hardware path)**
+unconditionally; LORA32's default uses **rate_bits=0** (native clock; bit16 only
+for divider=6, bit15 for divider=1). If the 16 MS/s path's clock isn't running
+the engine samples nothing — the prime suspect. LORA32's `prepare_rx()` also
+adds `phy_stop_tx_tone(1)` + `gain_apply()` + an RX filter via chip-i2c block
+**0x67** (regs 4/5, bits 0-5).
+
+**TESTED + RULED OUT:** LORA32's exact engine sequence (`lcap`, dividers 0/1/6 →
+rate_bits 0/bit15/bit16) still gives `done=0`, all-sentinel. So the engine
+registers are NOT the gate — CTRL bit16 vs rate_bits=0 makes no difference.
+
+**Conclusion:** the gate is the BB/ADC not sampling — the radio/PHY *state*, not
+the engine. LORA32's capture works under full ESP-IDF PHY init; our bare-metal
+`phyrecon` skips three things that hang bare-metal: `set_rx_gain_table` (bb_init,
+RX gain), rf_init slot 0x13c, and the BBPLL reg5 trigger. One of these (most
+likely the RX-gain path) is the probable BB-sample enabler. Next (Option A):
+reconstruct `set_rx_gain_table` with printfs to find its hang; if fixing it flips
+`done=0`, port LORA32's capture + the phyrecon init into FunSDR.
+
+**A1 results (gain workaround, clkfull, sub-function map):**
+- Manual gain force — LORA32 CHAT runs "manual gain code 65"; the ROM entry
+  `rx_gain_force` @ `0x4000642c` (called twice, verify via `0x6001c02c`) does
+  **not stick** bare-metal: the AGC-force register reads back `0x00000000`
+  (FunSDR had flagged this ROM entry UNVERIFIED). Capture unchanged (`done=0`).
+- `set_rx_gain_table` internals mapped: `set_rx_gain_param` touches FE regs
+  `0x60006110`/`0x6000607c` and calls `set_rx_gain_cal_iq`/`set_rx_gain_cal_dc`
+  (IQ/DC calibration — poll-until-done hang candidates); `set_rf_freq_offset` →
+  `set_rfpll_freq`; `wr_rx_gain_mem` loops the table writes.
+- `clkfull` (`0x60026014 |= 0xFB9FCF`, a superset of `clk`) is a **regression**:
+  the register reads back `0xFFFFFFFF` after the write and the engine RUN write
+  then bus-stalls (with `clk` alone it survives). Bits 16/17/23 (BB/NRX region)
+  destabilize the clock/register state. Keep `0x78078F`.
+
+**Hardware verdict — the board is FINE (LORA32 INFO19 cross-test).** The tested
+LORA32 ESP-IDF firmware was flashed to this board and exchanged messages
+bidirectionally with a second board: our "HELLO FROM NODE 51" broadcast was
+received by the peer, and the peer's "hi"/"hii" replies were captured here.
+`MODEMSTATS`: `bb_samples=701,436,178`, `adc_overruns=0`, `bb_overruns=0`,
+`frames=15`, `crc_fail=0`, `quality=37`; `MODEMLIFETIME`: `rx_sessions=4`,
+`stream_failures=0`. **The RF/BB/ADC capture path is healthy under ESP-IDF** —
+the bare-metal `done=0` is a software/PHY-init gap, not a hardware fault.
+
+---
+
 ## 13. Bench methodology (how the ROM was decoded)
 
 1. `peek <addr> <len>` dumps memory as words (word loads required for ROM).
