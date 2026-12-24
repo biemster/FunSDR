@@ -256,6 +256,12 @@ state. Consistent with this, the wakeup method's channel-set fails gracefully
 (`set_chan error! 0`) against the zero table — the RF channel/ADC path is likely dead,
 which would stall the engine's DMA source on RUN.
 
+> **Update (§14):** found — `tools/funsdr-phy-probe.c` completes the full
+> bare-metal bring-up (ROM trampolines + translated `phy_param`, no libphy) and
+> captures 4096/4096 words. `esp_phy_enable`'s "closed gap" turned out to be the
+> `phy_param` struct contents + the SoC/Wi-Fi clock gates — not an unfillable
+> black box.
+
 ---
 
 ## 8. chip-i2c analog access
@@ -518,7 +524,7 @@ sample-enable gate (§12c) still blocks capture even with the PLL locked.
 
 ---
 
-## 12e. The capture gate: dump engine gets zero samples (open blocker) + LORA32 lead
+## 12e. The capture gate: dump engine gets zero samples (RESOLVED — see §14) + LORA32 lead
 
 Even with the **full `register_chipv7_phy` reconstruction running end-to-end**
 (`phyrecon`: rf_init → bb_init → post-init tail → get_temp_init), the manual
@@ -597,6 +603,63 @@ the bare-metal `done=0` is a software/PHY-init gap, not a hardware fault.
    (`bench/console.py`) sends commands and captures until the `fun>` prompt returns.
    A hung chip is recovered with `esptool --chip esp32s3 -p /dev/ttyACM0 run` (no manual
    reset needed).
+
+---
+
+## 14. The capture gate is BROKEN — hardware-verified bare-metal probe (done=1, 4096/4096)
+
+**Status: gate broken.** `tools/funsdr-phy-probe.c` (v2, hardware-verified on the
+bench board; build via `make probe`, flash via `make flash-probe`) brings the WDEV
+dump engine up from a cold start on pure ESP32fun — no ESP-IDF, no libphy, no ROM
+PHY-object reconstruction — and captures **4096/4096 non-sentinel words** into SRAM
+Bank 1 (`0x3FCC0000`), at gain 65 and gain 20. The §12e blocker is resolved; the
+six missing facts (all now documented in the probe header) were:
+
+1. **SoC clock switch — `0x600C0060` SOC_CLK_SEL (bits [11:10]) = 1 (PLL).**
+   ESP-ROM/ESP32fun leave `SYSTEM_SYSCLK_CONF_REG` at `0x000A8001` (XTAL, 20 MHz
+   CPU/APB). The BB/AGC APB slave (`0x6001C000..0x6001CD0C`) is clock-gated and
+   reads back `0x00000000` until the switch to 80 MHz. *This — not the Wi-Fi clock
+   gates — was the dead APB that made every BB/AGC register write vanish.*
+2. **WDEV dump clock — BIT(6) of `SYSCON_WIFI_CLK_EN_REG` (`0x60026014`).**
+   `0x0078078F` (WIFI_BT_COMMON) leaves `0x60033d5c/0x60033d90` write-ignored;
+   `0x007807CF` adds BIT(6) (WDEV) with the BT clocks (bits 11/12/16/17) off.
+   Independently matches eSpDR's `SYSTEM_WIFI_CLK_EN_REG |= 1<<6` finding.
+3. **`ROM_PHY_PARAM_ADDR` (`0x40006324`) takes the translated 1024-byte
+   `phy_param` struct**, not the raw 128-byte init blob: Entry 0 of ESP-IDF's
+   `esp32s3/phy_multiple_init_data.bin` (bytes 176..303), offsets decoded from
+   `phy_init.o:register_chipv7_phy_init_param`; `phy_param[0x1f2]` = channel.
+   All-zeros → `rom_set_chan_reg` prints `set_chan error! 0` (§7.4's symptom).
+4. **BBPLL reg5 skip** — with USB alive (`phy_param[0x2a6] != 0`), libphy's
+   `i2c_bbpll_set` skips the reg5 retrigger because it would kill the running
+   480 MHz CPU/USB clock. The probe writes only bias regs 9/10 (block `0x66`).
+5. **Gain-force sandwich** — `ROM_PBUS_WORKMODE` (`0x40005e2c`) resets
+   `0x6001c02c` back to gain 50. So: force gain (+1 ms settle) *before*
+   `prepare_rx_chain()` — this moves FE reg `0x600060c0` into live ADC mode
+   (`0xF1E0F013/0xFE1F0C13`) — then force gain *again* after.
+6. **Bank/IRAM collision** — on S3, IRAM = DRAM + `0x006F0000`. Bank 2 (own=4,
+   `0x3FCD0000`) overlaps ESP32fun's `.text` at `0x403C8700` → granting own=4 with
+   RUN locks the CPU's own code bank (IllegalInstruction / trap). **Bank 1
+   (own=2, `0x3FCC0000`) is free under ESP32fun and captures cleanly.** The old
+   `0x3FCD0000` bank choice mapped straight onto the running firmware.
+
+**Sample format** (`DUMP_LANE_REG 0x60033d90 = 0x000c2040`): each word = two
+10-bit two's-complement samples, I = [9:0], Q = [19:10]; bits [27:20] echo the
+active RX gain index (0x41=65, 0x14=20). HW RX DC-cal is skipped, so a static DC
+offset remains; `remove_dc_offset()` subtracts the per-capture rounded mean and
+emits zero-mean packed int16 (Q<<16 | I).
+
+**eSpDR cross-reference** (`eSpDR-main/`, h0m3us3r): the alternative bare-metal
+route — link vendor `libphy.a` + `register_chipv7_phy(PHY_RF_CAL_FULL, empty cal
+record)` + 5 hook stubs (`phy_enter/exit_critical`, `phy_printf`,
+`coex_pti_print`, `esp_timer_get_time`). Its register map, the `0x60033d90`
+byte-selector write, and the RX bring-up order agree with the probe. Kept as
+reference especially for **LO modes 5/6** (`eSpDR-main/docs/LO-EXTENSION.md`) —
+the path to tuning below the Wi-Fi band (LoRa sub-GHz coverage).
+
+**Next:** fold the probe sequence into the FunSDR firmware (`sdr_radio.c`), then
+RF sensitivity / 80-entry RX gain LUT (`gen_rx_gain_table` + `wr_rx_gain_mem`),
+channel tuning ch1–13 (`sdm_digits`), the WDEV rate divider, and the sub-GHz LO
+plan.
 
 ---
 

@@ -1,54 +1,127 @@
 /* ============================================================================
  * funsdr-phy-probe.c
  * ----------------------------------------------------------------------------
- * Minimal, STANDALONE ESP32-S3 Wi-Fi-radio raw I/Q capture bring-up.
- * Bare metal (ESP32fun, NO ESP-IDF, NO libphy). One file. `int main(void)`.
+ * Standalone bare-metal ESP32-S3 Wi-Fi radio raw I/Q capture guide & bring-up.
+ * Bare metal (ESP32fun, NO ESP-IDF, NO libphy). Single file (`int main(void)`).
  *
- * WHAT THIS IS
- * ------------
- * A "question to the community". This file runs the shortest bare-metal sequence
- * we believe is needed to capture raw I/Q from the ESP32-S3's built-in 2.4 GHz
- * Wi-Fi radio via the WDEV "dump engine" (an SRAM bank at 0x3fcd0000):
+ * OVERVIEW
+ * --------
+ * Captures 4096 words (4096 raw I/Q sample pairs) from the ESP32-S3 built-in
+ * 2.4 GHz Wi-Fi radio via the WDEV hardware dump engine into internal SRAM Bank 1
+ * (0x3FCC0000), completely bypassing Espressif's closed libphy.a and Wi-Fi stack.
  *
- *   clocks -> ROM analog bring-up -> BBPLL bias -> RFPLL tuning -> (RX gain,
- *   MISSING) -> dump-engine arm/trigger -> report whether samples landed.
+ * BRING-UP PIPELINE & CRITICAL SILICON REQUIREMENTS
+ * -------------------------------------------------
+ *   1. SoC PLL clock switch (0x600C0060):
+ *      ESP-ROM and esp32fun leave SYSTEM_SYSCLK_CONF_REG in XTAL mode
+ *      (0x000A8001: SOC_CLK_SEL=0, PRE_DIV_CNT=1 -> 20 MHz CPU / 20 MHz APB).
+ *      USB-Serial/JTAG already keeps the 480 MHz BBPLL running (for 48 MHz USB),
+ *      but the Wi-Fi Baseband/AGC APB slave (0x6001C000..0x6001CD0C) receives no
+ *      clock and reads back 0x00000000 until SOC_CLK_SEL is switched to PLL_CLK
+ *      (1 -> 80 MHz CPU / 80 MHz APB).
  *
- * THE PROBLEM
- * -----------
- * On our board the dump engine RUNs but captures ZERO samples: DONE never sets
- * and the bank stays 100% sentinel (0xa5a0055a). The hardware is PROVEN healthy:
- * the same board, flashed with the tested ESP-IDF LORA32/INFO19 firmware, captures
- * 701,436,178 BB samples with adc_overruns=0 / bb_overruns=0 and exchanges messages
- * with a second board. So this is a SOFTWARE / PHY-BRING-UP gap, not a fault.
+ *   2. Modem digital clock gates (0x60026014, 0x6002600C, 0x60026010):
+ *      - SYSCON_WIFI_CLK_EN_REG (0x60026014) resets to 0xFFFCE030.
+ *      - 0x0078078F (SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M) clocks FE/SYSCON/MAC
+ *        common blocks, but leaves the WDEV dump engine (0x60033d5c/0x60033d90)
+ *        write-ignored.
+ *      - BIT(6) (0x00000040) specifically clocks the WDEV dump registers.
+ *        0x007807CF enables WDEV while leaving BT clocks (bits 11,12,16,17 in
+ *        the full 0x00FB9FCF mask) disabled.
+ *      - 0x6002600C |= BIT(1) (from libphy phy_reg.o:phy_wifi_enable_set(1))
+ *        gates baseband/AGC access (checked by phy_pbus.o:ram_pbus_force_mode).
+ *      - 0x60026010 |= 0x20000 (from libphy phy_reg.o:rx_11b_opt).
  *
- * Every place we suspect a missing step is marked:
+ *   3. phy_param translation & ROM init (phy_init.o / Boot ROM rev v0.2):
+ *      - ROM_PHY_PARAM_ADDR takes the 1024-byte internal `phy_param` struct, NOT
+ *        the raw 128-byte init file. Passing all-zeros makes rom_set_chan_reg
+ *        (phy_basic.o) print `set_chan error! 0`. Below we translate Entry 0
+ *        from esp-idf's phy_multiple_init_data.bin (bytes 176..303) using the
+ *        exact offsets from phy_init.o:register_chipv7_phy_init_param, plus set
+ *        phy_param[0x1f2] = 1 (channel 1).
+ *      - Running PBUS/RXCLK before ROM_FE/AGC/BB_REG_INIT lets FE init see the
+ *        active RX clocks; re-running PBUS/RXCLK after tuning keeps RX active.
  *
- *     *** MISSING-BIT (MB-n): <what> ***
+ *   4. BBPLL bias (block 0x66) & why reg5 is skipped:
+ *      Per libphy phy_api.o:phy_bbpll_en_usb and phy_i2c.o:i2c_bbpll_set, when
+ *      USB is active (phy_param[0x2a6] != 0), libphy skips writing BBPLL reg5
+ *      because re-triggering BBPLL kills the active CPU/USB clock.
  *
- * and collected in the MISSING-BIT INDEX below, ordered by our current suspicion.
- * MB-1 (clocks) is the one we are most unsure about and would like help with.
+ *   5. RFPLL tuning (blocks 0x62/0x63):
+ *      Programs fractional-N SDM digits and triggers calibration (2412 MHz = ch1).
+ *
+ *   6. BB/AGC registers & PBUS gain-clobber ordering:
+ *      - Call ROM_AGC_REG_INIT() immediately after ROM_FE_REG_INIT() without
+ *        clobbering its arg1 register (sets 0x6001c0a4 = 0x00602346).
+ *      - Apply 0x6001cd0c = 0x117 (phy_feature.o:phy_chan_dump_cfg), plus
+ *        0x6001cc48 = 0x170433af and 0x6001c400 |= 0x6000 (ram_bb_reg_init).
+ *      - CRITICAL ORDERING: Force gain + 1ms settle BEFORE prepare_rx_chain()
+ *        so FE register 0x600060c0 enters live ADC mode (0xF1E0F013/0xFE1F0C13),
+ *        then re-force gain AFTER prepare_rx_chain() because ROM_PBUS_WORKMODE()
+ *        (phy_pbus.o:ram_pbus_force_mode) resets 0x6001c02c back to gain 50.
+ *
+ *   7. SRAM bank ownership & esp32fun IRAM collision (0x600C101C):
+ *      On ESP32-S3, IRAM = DRAM + 0x006F0000:
+ *      - Bank 2 (own=4) maps 0x3FCD0000..0x3FCDFFFF <-> IRAM 0x403C0000..0x403CFFFF.
+ *        Under esp32fun, firmware `.text` is linked at 0x403C8700, so granting
+ *        own=4 + RUN=1 locks the CPU's own code bank (IllegalInstruction / trap).
+ *      - Bank 1 (own=2) maps 0x3FCC0000..0x3FCCFFFF <-> IRAM 0x403B0000..0x403BFFFF,
+ *        which is free under esp32fun and captures cleanly (done=1, 4096/4096).
+ *
+ *   8. Sample word format (DUMP_LANE_REG = 0x000C2040) & DC offset removal:
+ *      Each 32-bit word packs two 10-bit two's-complement samples:
+ *        I = bits [9:0]    (sign-extend from bit 9)
+ *        Q = bits [19:10]  (sign-extend from bit 19)
+ *      Bits [27:20] echo the active RX gain index (e.g. 0x41=65, 0x14=20).
+ *      Because libphy's hardware RX DC calibration (set_rx_gain_cal_dc /
+ *      pbus_rx_dco_cal in phy_rx_cal.o) is skipped, raw captures carry a
+ *      static DC offset that remove_dc_offset() subtracts per capture.
+ *
+ * NEXT STEPS FOR FULL SDR RECEIVER (BEYOND THIS BRING-UP PROBE)
+ * ------------------------------------------------------------
+ *   1. RF sensitivity & 80-entry RX gain LUT check:
+ *      Transmit a known 2412 MHz (ch 1) packet or carrier from a second
+ *      board and verify sample amplitude exceeds the ~8-10 LSB idle floor.
+ *      Notice span stays ~8-10 LSB across gain=0..75 while DC mean shifts;
+ *      if RF sensitivity is low, port the 80-entry RX gain table loader
+ *      (phy_rx_gain.o:gen_rx_gain_table + wr_rx_gain_mem) or
+ *      phy_reg.o:ram_enable_wifi_agc() from libphy.a (and optionally
+ *      phy_rx_cal.o:pbus_rx_dco_cal_1step if large DC risks ADC clipping).
+ *
+ *   2. Channel tuning & baseband sample rate:
+ *      Verify sdm_digits(freq_mhz) across channels 1-13 (2412..2472 MHz)
+ *      and tune WDEV rate divider bits [16:15] in DUMP_CTRL_REG (0x60033d5c)
+ *      to match your downstream DSP sample rate.
  *
  * BUILD (ESP32fun)
  * ---------------
- *   mkdir probe && cp funsdr-phy-probe.c probe/main.c
- *   python <esp32fun>/tools/esp32fun.py build --chip esp32s3 --project probe
- *   esptool --chip esp32s3 -p PORT -b 460800 write_flash 0x0 probe/build/firmware.bin
- *   # open the USB Serial/JTAG port at 115200 8N1
+ *   python <esp32fun>/tools/esp32fun.py build --chip esp32s3 --project <dir>
+ *   esptool --chip esp32s3 -p PORT -b 460800 write_flash 0x0 build/firmware.bin
+ *   # open USB Serial/JTAG at 115200 8N1
  *
- * PROVENANCE
- * ----------
- * Sequences are derived from: NoModem/esp-sdr (original-ESP32 dump engine), the
- * LORA32 INFO19 receiver.c (a WORKING ESP32-S3 capture under IDF), and disassembly
- * of Espressif's closed libphy (register_chipv7_phy, rf_init, bb_init,
- * i2c_bbpll_set, set_rx_gain_table). ROM entry points are ESP32-S3 rev v0.2
- * boot-ROM addresses. All register offsets verified on real silicon.
+ * PROVENANCE SUMMARY
+ * ------------------
+ * - ESP-IDF soc/syscon_reg.h, soc/system_reg.h, soc/rtc_cntl_reg.h, phy_init.c
+ * - ESP-IDF esp32s3/phy_multiple_init_data.bin (Entry 0 at bytes 176..303)
+ * - Espressif libphy.a (ESP32-S3):
+ *     phy_api.o     : phy_bbpll_en_usb, phy_force_rx_gain
+ *     phy_basic.o   : rom_set_chan_reg
+ *     phy_debug.o   : phy_reg_check (peripheral register windows)
+ *     phy_feature.o : phy_chan_dump_cfg (0x6001cd0c = 0x117)
+ *     phy_i2c.o     : i2c_bbpll_set
+ *     phy_init.o    : register_chipv7_phy, register_chipv7_phy_init_param,
+ *                     ram_phy_wakeup_init, rom_phy_xpd_rf
+ *     phy_pbus.o    : ram_pbus_force_mode
+ *     phy_reg.o     : phy_wifi_enable_set, ram_bb_reg_init, rx_11b_opt
+ *     phy_rfpll.o   : chip_v7_set_chan / SDM tuning
+ * - NoModem/esp-sdr, h0m3us3r/eSpDR, LORA32 INFO19 receiver.c (WDEV dump regs)
+ * - ESP32-S3 rev v0.2 Boot ROM entry points (0x40005e2c..0x4000642c)
  * ============================================================================
  */
 
 #include <esp32fun.h>
 #include <stdint.h>
 
-/* ESP32fun console helpers (USB Serial/JTAG). */
 extern void fun_usb_flush(void);
 #define PR(...)  do { fun_printf(__VA_ARGS__); fun_usb_flush(); } while (0)
 
@@ -56,138 +129,96 @@ extern void fun_usb_flush(void);
  * REGISTER / MEMORY MAP  (ESP32-S3)
  * ============================================================================ */
 
-/* --- Clocks ------------------------------------------------------------- */
-/* SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M. Bits 0-3,7-10,15-17,19-22 clock the Wi-Fi
- * MAC / BB / FE / WDEV digital blocks. CLEAR AT RESET — must be set or any write
- * to a Wi-Fi block bus-stalls. This single mask (0x78078F) is enough to make the
- * dump-engine RUN write "survive" (no bus stall). */
-#define SYS_WIFI_CLK_REG     0x60026014u
+/* --- System & RTC Clocks / Power / Resets ------------------------------- */
+#define SYS_CPU_PER_CONF_REG 0x600C0010u /* CPUPERIOD_SEL=0, PLL_FREQ_SEL=1  */
+#define SYS_SYSCLK_CONF_REG  0x600C0060u /* SOC_CLK_SEL [11:10]: 0=XTAL 1=PLL*/
+#define SYS_WIFI_BB_CFG_REG  0x6002600Cu /* BIT(1) from phy_wifi_enable_set  */
+#define SYS_WIFI_CFG2_REG    0x60026010u /* BIT(17) from phy_reg.o:rx_11b_opt*/
+#define SYS_WIFI_CLK_REG     0x60026014u /* SYSCON_WIFI_CLK_EN_REG (rst FFFCE030) */
+#define SYS_WIFI_RST_REG     0x60026018u /* SYSCON_WIFI_RST_EN_REG (bit0 BB_RST)  */
+#define RTC_DIG_PWC_REG      0x60008090u /* BIT(17) = RTC_CNTL_WIFI_FORCE_PD */
+#define RTC_DIG_ISO_REG      0x60008094u /* BIT(28) = RTC_CNTL_WIFI_FORCE_ISO*/
+
+/* WIFI_BT_COMMON (0x78078F) + BIT(6) (0x40) clocks WDEV without enabling BT */
 #define CLK_WIFI_BT_COMMON   0x0078078Fu
-/* "clkfull" = SYSTEM_WIFI_CLK_EN full mask 0x00FB9FCF (adds bits 6,11,12,15,16,
- * 17,23). SEE MB-1 — this is a REGRESSION, do not just OR it in. */
-#define CLK_WIFI_FULL        0x00FB9FCFu
+#define CLK_WDEV_EN_BIT      (1u << 6)
 
 /* --- chip-i2c master (analog register bridge) --------------------------- */
-/* Analog/RF blocks are programmed over a small on-chip I2C master. Two host
- * ports; the host is selected by the block id: host = ((1<<((blk-0x62)&31)) &
- * 0x227) ? 1 : 0. A write is a 32-bit command word; bit25 is "busy". */
 #define CI2C_BASE            0x6000E000u
-#define CI2C_BUSY            (1u<<25)
-#define ROM_I2C_READREG      0x40005cd0u   /* trampoline: u32 (blk, host, reg) */
+#define CI2C_BUSY            (1u << 25)
+#define ROM_I2C_READREG      0x40005cd0u /* u32 (blk, host, reg)             */
 
-/* --- RF synthesizer (via chip-i2c) -------------------------------------- */
-#define BLK_RFPLL            0x62u   /* RFPLL control / cap / cal-trigger     */
-#define BLK_RFSDM            0x63u   /* RFPLL sigma-delta modulation word     */
-#define BLK_BBPLL            0x66u   /* BB (baseband) PLL bias / divider cal  */
-#define BLK_LOSEL            0x65u   /* LO divider selector (5/6 path)        */
+/* --- Analog / RF blocks (via chip-i2c) ---------------------------------- */
+#define BLK_RFPLL            0x62u       /* RFPLL control / cap / cal-trigger*/
+#define BLK_RFSDM            0x63u       /* RFPLL sigma-delta modulation word*/
+#define BLK_LOSEL            0x65u       /* LO divider / RX frontend         */
+#define BLK_BBPLL            0x66u       /* Baseband PLL (480 MHz)           */
 
-/* --- Baseband / front-end / AGC (direct APB, not chip-i2c) -------------- */
-#define REG_FE_BASE          0x60006000u
-#define REG_AGC_FORCE        0x6001c02cu /* gain force: idx 31:24, force bit23 */
-#define REG_BB_TOP           0x6001cd0cu /* =0x117 in register_chipv7_phy tail */
+/* --- Baseband / Front-End / AGC (direct APB) ---------------------------- */
+#define REG_FE_BASE          0x60006000u /* Front-end base                   */
+#define REG_AGC_FORCE        0x6001c02cu /* [31:24]=gain idx, bit23=force    */
+#define REG_BB_C400          0x6001c400u /* |=0x6000 in ram_bb_reg_init      */
+#define REG_BB_CC48          0x6001cc48u /* =0x170433af in ram_bb_reg_init   */
+#define REG_BB_TOP           0x6001cd0cu /* =0x117 in phy_chan_dump_cfg      */
 
-/* --- Dump engine (WDEV debug block) ------------------------------------- */
-#define DUMP_CTRL_REG        0x60033d5cu /* bit31 RUN, bit19 TRIGGER, bit18 DONE */
-#define DUMP_LANE_REG        0x60033d90u /* RX I/Q lane config; 0x000c2040 = IQ  */
-#define SRAM_OWNER_REG       0x600c101cu /* bank ownership handoff              */
-#define IQ_BANK              0x3fcd0000u /* SRAM bank used as the capture buffer */
+/* --- WDEV Dump Engine & SRAM Bank Ownership ----------------------------- */
+#define DUMP_CTRL_REG        0x60033d5cu /* bit31 RUN, bit19 TRIG, bit18 DONE*/
+#define DUMP_LANE_REG        0x60033d90u /* 0x000c2040 = lanes 0,1,2,3 (I/Q) */
+#define SRAM_OWNER_REG       0x600c101cu /* [3:0]: bit1 (2)=Bank1 0x3FCC0000 */
+#define IQ_BANK              0x3fcc0000u /* Bank 1 (0x3FCD0000 holds .text!) */
+#define IQ_BANK_AC           0x3fcc4000u /* Bank 1 upper part to hold AC smp */
+#define IQ_BANK_OWNER_MASK   2u          /* Grant Bank 1 (0x3FCC0000) to WDEV*/
 #define BANK_WORDS           4096u
 #define SENTINEL             0xa5a0055au
 
-/* --- ROM entry points (ESP32-S3 rev v0.2 boot ROM) ---------------------- */
-#define ROM_I2CMST_REG_INIT  0x40006000u  /* void  — init chip-i2c master       */
-#define ROM_PBUS_WORKMODE    0x40005e2cu  /* void  — pbus work mode             */
-#define ROM_PBUS_XPD_TX_OFF  0x40005e50u  /* void  — power down TX path         */
-#define ROM_PBUS_XPD_RX_ON   0x40005e44u  /* u32   — power up RX path (1)       */
-#define ROM_SET_RXCLK_EN     0x40005f10u  /* u32   — RX sample clock enable (1) */
-#define ROM_PHY_PARAM_ADDR   0x40006324u  /* void* — register phy_param buffer  */
-#define ROM_PHY_WAKEUP_INIT  0x40006348u  /* void                               */
-#define ROM_PHY_REG_INIT     0x40006330u  /* void                               */
-#define ROM_PHY_BBPLL_CAL    0x4000630cu  /* u32   — BBPLL calibration (0)      */
-#define ROM_FE_REG_INIT      0x40006018u  /* void  — front-end register init    */
-#define ROM_AGC_REG_INIT     0x40006024u  /* void  — AGC register init          */
-#define ROM_BB_REG_INIT      0x40006030u  /* void  — baseband register init     */
-#define ROM_RX_GAIN_FORCE    0x4000642cu  /* void (manual, index) — UNVERIFIED  */
+/* --- ESP32-S3 rev v0.2 Boot ROM entry points ---------------------------- */
+#define ROM_I2CMST_REG_INIT  0x40006000u /* void  — init chip-i2c master     */
+#define ROM_FE_REG_INIT      0x40006018u /* void  — front-end register init  */
+#define ROM_AGC_REG_INIT     0x40006024u /* void  — AGC register init        */
+#define ROM_BB_REG_INIT      0x40006030u /* void  — baseband register init   */
+#define ROM_PBUS_WORKMODE    0x40005e2cu /* void  — PBUS work mode (clobbers AGC_FORCE!) */
+#define ROM_PBUS_XPD_RX_ON   0x40005e44u /* u32   — power up RX path (1)     */
+#define ROM_PBUS_XPD_TX_OFF  0x40005e50u /* void  — power down TX path       */
+#define ROM_SET_RXCLK_EN     0x40005f10u /* u32   — RX sample clock enable(1)*/
+#define ROM_PHY_BBPLL_CAL    0x4000630cu /* u32   — BBPLL calibration (0)    */
+#define ROM_PHY_PARAM_ADDR   0x40006324u /* void* — register phy_param struct*/
+#define ROM_PHY_REG_INIT     0x40006330u /* void  — ROM PHY register init    */
+#define ROM_PHY_WAKEUP_INIT  0x40006348u /* void  — ROM PHY wakeup init      */
+#define ROM_RX_GAIN_FORCE    0x4000642cu /* void  (manual, index)            */
 
-typedef void    (*rom_void_t)(void);
-typedef void    (*rom_u32_t)(unsigned);
-typedef void    (*rom_param_t)(void *);
+typedef void     (*rom_void_t)(void);
+typedef void     (*rom_u32_t)(unsigned);
+typedef void     (*rom_param_t)(void *);
+typedef void     (*rom_gain_t)(unsigned, unsigned);
 typedef unsigned (*rom_i2c_rd_t)(unsigned, unsigned, unsigned);
-
-/* ============================================================================
- * MISSING-BIT INDEX  (ordered by suspicion — MB-1 is the one we want help on)
- * ============================================================================
- * MB-1  CLOCKS. We only enable CLK_WIFI_BT_COMMON (0x78078F). The "full" mask
- *       (0xFB9FCF) adds bits 6,11,12,15,16,17,23 (BB/NRX region). Enabling the
- *       full mask makes SYS_WIFI_CLK_REG read back 0xFFFFFFFF and the dump-engine
- *       RUN write bus-STALL — so it is NOT simply "OR in more clock". Hypothesis:
- *       a BB/NRX clock bit gates the BB/ADC sample path, while another bit in the
- *       full mask destabilises the clock controller / register bus. We have NOT
- *       been able to isolate which bit does what. *** This is our top question. ***
- *
- * MB-2  PHY CALIBRATION (register_chipv7_phy). The vendor's full calibration lives
- *       in Espressif's closed libphy.a. It HANGS bare-metal at several points
- *       (mapped by disassembly): rf_init method-slot 0x13c, bb_init's
- *       set_rx_gain_table, and i2c_bbpll_set's BBPLL "reg5" trigger write. We skip
- *       all of them here. Under IDF the same code completes — so something the
- *       bare-metal path is missing lets those hang. Suspect a calibration-done /
- *       ready poll that never clears.
- *
- * MB-3  RX GAIN. LORA32 (working, under IDF) runs "manual gain code 65". The ROM
- *       rx_gain_force (0x4000642c) does NOT stick bare-metal: AGC_FORCE reg reads
- *       back 0x00000000 after forcing. set_rx_gain_table hangs (see MB-2). We have
- *       NO working RX-gain path here. (Gain sets amplitude, so this alone may not
- *       explain zero samples — but the RX analog chain may be gated on it.)
- *
- * MB-4  IQ / DC CALIBRATION. set_rx_gain_param calls set_rx_gain_cal_iq and
- *       set_rx_gain_cal_dc (inside the hanging set_rx_gain_table). These are
- *       poll-until-done calibration routines. Not done here.
- *
- * MB-5  ENGINE SAMPLE SOURCE / BB-ADC ENABLE. We configure the dump engine's lane
- *       (0xC2040) and rate, but we have NOT found an explicit "start BB ADC /
- *       enable sample path" bit. LORA32 under IDF relies on the full PHY init for
- *       this. Possibly a BB register (0x6001Cxxx) or a WDEV capture-enable we have
- *       not identified. *** Second-biggest question. ***
- *
- * MB-6  BBPLL reg5 TRIGGER. i2c_bbpll_set's conditional write to BBPLL block 0x66
- *       reg5 hangs (block goes unresponsive mid-transaction). Skipped. Might be a
- *       required BBPLL start/trigger.
- *
- * MB-7  RFPLL LOCK STATE after channel set. chip_v7_set_chan / LO-plan handling
- *       leaves the RFPLL "above window" (status bits 3:2 == 2) in our flow, whereas
- *       a clean rfpll alone locks (status 0). Capture failed in BOTH states, so this
- *       is probably not THE gate, but a usable SDR needs it fixed.
- * ============================================================================ */
 
 /* ============================================================================
  * HELPERS
  * ============================================================================ */
 
-/* chip-i2c host for a block id (ROM convention). */
+/* ESP32-S3 chip-i2c host map (verified from libphy.a phy_debug.o:phy_i2c_check):
+ * host 1: 0x62 (rfpll), 0x63 (rfpll_sdm), 0x64 (rfrx)
+ * host 0: 0x61 (ulp), 0x65 (ckgen), 0x66 (bbpll), 0x67 (bbtop), 0x69 (sar),
+ *         0x6A (bias), 0x6B (txrf), 0x6D (dig_reg) */
 static unsigned ci2c_host(unsigned blk)
 {
-    return ((1u << ((blk - 0x62u) & 31u)) & 0x227u) ? 1u : 0u;
+    return (blk >= 0x62u && blk <= 0x64u) ? 1u : 0u;
 }
 
-/* Raw chip-i2c write: cmd = 0x05000000 | data<<16 | reg<<8 | blk; poll busy. */
 static void ci2c_w(unsigned blk, unsigned reg, unsigned data)
 {
     volatile unsigned *p =
         (volatile unsigned *)(uintptr_t)(CI2C_BASE + 4u * ci2c_host(blk));
     *p = 0x05000000u | ((data & 0xffu) << 16) | ((reg & 0xffu) << 8) | (blk & 0xffu);
     for (unsigned i = 0; i < 1000000u; i++)
-        if (!(*p & CI2C_BUSY)) break;   /* bounded — never hang the probe */
+        if (!(*p & CI2C_BUSY)) break;
 }
 
-/* chip-i2c read via the ROM trampoline. */
 static unsigned ci2c_r(unsigned blk, unsigned reg)
 {
     return ((rom_i2c_rd_t)ROM_I2C_READREG)(blk, ci2c_host(blk), reg);
 }
 
-/* rom_i2c_writeReg_Mask equivalent (read-modify-write a bit field).
- * Arg order matches libphy's rom_i2c_writeReg_Mask(blk, port, reg, msd, shift,
- * val): field = bits [shift .. msd], width = msd-shift+1. */
 static unsigned ci2c_wmask(unsigned blk, unsigned reg, unsigned msd,
                            unsigned shift, unsigned val)
 {
@@ -198,20 +229,150 @@ static unsigned ci2c_wmask(unsigned blk, unsigned reg, unsigned msd,
     return nw;
 }
 
-/* Vendor RFPLL fractional-N SDM synthesis (decoded from libphy phy_rfpll).
- * X = 500*mhz + 32*ofs - 32*D, D = sel*3000 (sel=0 -> 120000); base-256 digits
- * with 32-bit wraparound. 2412 MHz -> {0xEB,0xAB,0x2E}. Bench-verified lock. */
+/* Vendor RFPLL fractional-N SDM synthesis (from libphy phy_rfpll.o). */
 static void sdm_digits(unsigned mhz, unsigned char b[3])
 {
-    int d  = 40 * 3000;                          /* sel = 0 */
-    int x  = (int)(500u * mhz) - 32 * d;         /* ofs = 0 */
+    int d  = 40 * 3000;
+    int x  = (int)(500u * mhz) - 32 * d;
     int q0 = x / d;
-    b[0] = (unsigned char)q0;                    /* MSB / integer byte        */
+    b[0] = (unsigned char)q0;
     int a8 = (int)((unsigned)(x - (q0 & 0xff) * d) << 8);
     int q1 = a8 / d;
     b[1] = (unsigned char)q1;
     int q2 = (int)((unsigned)(a8 - (q1 & 0xff) * d) << 8) / d;
-    b[2] = (unsigned char)q2;                    /* LSB                       */
+    b[2] = (unsigned char)q2;
+}
+
+/* Populate phy_param[1024] from esp-idf esp32s3 phy_multiple_init_data.bin Entry 0
+ * (offsets decoded from libphy.a phy_init.o:register_chipv7_phy_init_param). */
+static void build_phy_param(unsigned char phy_param[1024], unsigned chan)
+{
+    static const unsigned char init_data_0[128] = {
+        0x00, 0x00, 0x50, 0x50, 0x50, 0x4c, 0x4c, 0x48,
+        0x4c, 0x48, 0x48, 0x44, 0x4a, 0x46, 0x46, 0x42,
+        0x00, 0xff, 0x01, 0x46, 0x46, 0x46, 0x46, 0x46,
+        0x46, 0x46, 0x46, 0x46, 0x46, 0x46, 0x46, 0x46,
+        0xff, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+        0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0xff, 0x40,
+        0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+        0x40, 0x40, 0x40, 0x40, 0xff, 0x40, 0x40, 0x40,
+        0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x5d
+    };
+    for (unsigned i = 0; i < 1024u; i++) phy_param[i] = 0u;
+    phy_param[242] = init_data_0[0];
+    phy_param[243] = init_data_0[1];
+    for (unsigned i = 0; i < 14u; i++) phy_param[244u + i] = init_data_0[2u + i];
+    phy_param[260] = init_data_0[18];
+    for (unsigned i = 0; i < 9u; i++) phy_param[0x105u + i] = init_data_0[61u + i];
+    phy_param[0x118] = init_data_0[71];
+    phy_param[0x119] = init_data_0[70];
+    phy_param[0x11a] = init_data_0[72];
+    phy_param[0x11c] = init_data_0[74];
+    phy_param[0x11d] = init_data_0[73] & 0x7fu;
+    phy_param[0x11e] = init_data_0[75];
+    phy_param[0x11f] = init_data_0[76];
+    phy_param[0x1f2] = (unsigned char)chan; /* initial channel for rom_set_chan_reg */
+}
+
+/* Arm PBUS RX mode and enable RX sample clock (+ 3ms settle).
+ * NOTE: ROM_PBUS_WORKMODE() resets AGC_FORCE (0x6001c02c), so force gain AFTER this! */
+static void prepare_rx_chain(void)
+{
+    ((rom_void_t)ROM_PBUS_WORKMODE)();
+    ((rom_void_t)ROM_PBUS_XPD_TX_OFF)();
+    ((rom_u32_t)ROM_PBUS_XPD_RX_ON)(1u);
+    ((rom_u32_t)ROM_SET_RXCLK_EN)(1u);
+    Delay_Us(12000u); /* ~3ms when CPU runs at 80 MHz vs esp32fun's 20 MHz assumption */
+}
+
+static int run_capture(unsigned words, volatile unsigned *bank)
+{
+    volatile unsigned *ctrl = (volatile unsigned *)DUMP_CTRL_REG;
+    volatile unsigned *lane = (volatile unsigned *)DUMP_LANE_REG;
+    volatile unsigned *own  = (volatile unsigned *)SRAM_OWNER_REG;
+
+    for (unsigned i = 0; i < words; i++) bank[i] = SENTINEL;
+    unsigned saved = *own;
+    *own  = (saved & ~0xfu) | IQ_BANK_OWNER_MASK; /* grant Bank 1 (0x3FCC0000) */
+    *ctrl = 0u;
+    *lane = 0x000c2040u;                          /* RX I/Q lanes 0..3        */
+    unsigned c = 0x80000000u | (words & 0x3fffu); /* RUN | word count         */
+    *ctrl = c;
+    *ctrl = c | (1u << 19);                       /* TRIGGER pulse            */
+    *ctrl = c;
+
+    int done = 0;
+    for (unsigned i = 0; i < 2000000u; i++) {
+        if ((*ctrl & (1u << 18)) != 0u) { done = 1; break; }
+    }
+    *ctrl = 0u;
+    *own  = saved;
+    return done;
+}
+
+/* Compute per-capture rounded DC mean and write zero-mean packed int16_t pairs
+ * ((uint16_t)Q_ac << 16 | (uint16_t)I_ac) into iq_ac_out. */
+static void remove_dc_offset(const volatile unsigned *raw_bank,
+                             volatile unsigned *iq_ac_out,
+                             unsigned words, int *i_dc_out, int *q_dc_out)
+{
+    int isum = 0, qsum = 0;
+    for (unsigned i = 0; i < words; i++) {
+        unsigned w = raw_bank[i];
+        int ii = (int)(w & 0x3ffu);         if (ii & 0x200) ii -= 1024;
+        int qq = (int)((w >> 10) & 0x3ffu); if (qq & 0x200) qq -= 1024;
+        isum += ii;
+        qsum += qq;
+    }
+    int half = (int)(words >> 1);
+    int i_dc = (isum >= 0) ? ((isum + half) / (int)words) : ((isum - half) / (int)words);
+    int q_dc = (qsum >= 0) ? ((qsum + half) / (int)words) : ((qsum - half) / (int)words);
+    for (unsigned i = 0; i < words; i++) {
+        unsigned w = raw_bank[i];
+        int ii = (int)(w & 0x3ffu);         if (ii & 0x200) ii -= 1024;
+        int qq = (int)((w >> 10) & 0x3ffu); if (qq & 0x200) qq -= 1024;
+        int16_t iac = (int16_t)(ii - i_dc);
+        int16_t qac = (int16_t)(qq - q_dc);
+        iq_ac_out[i] = ((unsigned)(uint16_t)qac << 16) | (unsigned)(uint16_t)iac;
+    }
+    *i_dc_out = i_dc;
+    *q_dc_out = q_dc;
+}
+
+static void print_iq_stats(const char *tag, volatile unsigned *bank,
+                           volatile unsigned *iq_ac, unsigned words)
+{
+    unsigned changed = 0, diffs = 0;
+    int i_dc = 0, q_dc = 0;
+    remove_dc_offset(bank, iq_ac, words, &i_dc, &q_dc);
+    int imin = 511, imax = -512, qmin = 511, qmax = -512;
+    int isum = 0, qsum = 0;
+    for (unsigned i = 0; i < words; i++) {
+        unsigned w = bank[i];
+        if (w != SENTINEL) changed++;
+        if (i > 0u && w != bank[i - 1u]) diffs++;
+        unsigned p = iq_ac[i];
+        int iac = (int)(int16_t)(p & 0xffffu);
+        int qac = (int)(int16_t)(p >> 16);
+        if (iac < imin) imin = iac;
+        if (iac > imax) imax = iac;
+        if (qac < qmin) qmin = qac;
+        if (qac > qmax) qmax = qac;
+        isum += iac;
+        qsum += qac;
+    }
+    PR("[%s] non-sentinel=%u/%u adjacent_diffs=%u dc=(%d,%d)\n",
+       tag, changed, words, diffs, i_dc, q_dc);
+    PR("[%s] I_ac: min=%d max=%d span=%d avg=%d | Q_ac: min=%d max=%d span=%d avg=%d\n",
+       tag, imin, imax, imax - imin, isum / (int)words,
+       qmin, qmax, qmax - qmin, qsum / (int)words);
 }
 
 /* ============================================================================
@@ -219,164 +380,143 @@ static void sdm_digits(unsigned mhz, unsigned char b[3])
  * ============================================================================ */
 int main(void)
 {
-    /* ESP32fun's startup has already run SystemInit() (console + clocks) — do
-     * NOT call it again. Loop so a connected terminal observes each run: the
-     * one-shot output at boot is otherwise easy to miss. */
+    static unsigned char phy_param[1024];
+
     for (;;) {
+        build_phy_param(phy_param, 1u);
+        PR("\n=== funsdr-phy-probe: ESP32-S3 bare-metal Wi-Fi I/Q bring-up ===\n");
 
-    PR("\n=== funsdr-phy-probe: minimal S3 Wi-Fi I/Q capture bring-up ===\n");
+        /* --------------------------------------------------------------
+         * STEP 1 — CLOCKS, POWER DOMAINS & RESETS
+         * 1) Switch SOC_CLK_SEL (0x600C0060) to PLL_CLK (1) so APB runs
+         *    at 80 MHz and 0x6001Cxxx (BB/AGC) comes out of clock-gate.
+         * 2) Enable WIFI_BT_COMMON + BIT(6) (WDEV) in 0x60026014.
+         * 3) Set phy_wifi_enable_set(1) bit (0x6002600C |= 2) and
+         *    rx_11b_opt bit (0x60026010 |= 0x20000).
+         * 4) Clear RTC Wi-Fi force power-down/isolation if asserted.
+         * -------------------------------------------------------------- */
+        unsigned sc_old = *(volatile unsigned *)SYS_SYSCLK_CONF_REG;
+        if (((sc_old >> 10) & 3u) != 1u) {
+            *(volatile unsigned *)SYS_SYSCLK_CONF_REG = (sc_old & ~0xFFFu) | (1u << 10);
+        }
+        *(volatile unsigned *)SYS_WIFI_CLK_REG   |= (CLK_WIFI_BT_COMMON | CLK_WDEV_EN_BIT);
+        *(volatile unsigned *)SYS_WIFI_BB_CFG_REG |= 2u;
+        *(volatile unsigned *)SYS_WIFI_CFG2_REG   |= 0x20000u;
 
-    /* ------------------------------------------------------------------
-     * STEP 1 — CLOCKS                                    *** MB-1 ***
-     * Enable the Wi-Fi/BT common modem clock. Without this, every write to a
-     * Wi-Fi block (including the dump engine) bus-stalls. 0x78078F is enough
-     * to make the engine RUN write survive.
-     *
-     * MB-1 (OUR TOP QUESTION): the FULL mask 0xFB9FCF adds bits 6,11,12,15,16,
-     * 17,23 (BB/NRX region). On our board enabling it makes this register read
-     * back 0xFFFFFFFF and the engine RUN write stall. So "more clock" is not the
-     * fix as-is. We suspect a BB/NRX bit here gates the BB/ADC sample path, but
-     * another bit in the full mask destabilises the clock controller. WHICH BIT
-     * DOES WHAT is unresolved — if you know the ESP32-S3 SYSTEM_WIFI_CLK_* bit
-     * layout (esp32s3 tech ref / soc/clk_tree.h), the answer may be here.
-     * ------------------------------------------------------------------ */
-    *(volatile unsigned *)SYS_WIFI_CLK_REG |= CLK_WIFI_BT_COMMON;
-    PR("[1] clk: 0x%08x |= 0x%08X -> readback 0x%08X\n",
-       SYS_WIFI_CLK_REG, CLK_WIFI_BT_COMMON, *(volatile unsigned *)SYS_WIFI_CLK_REG);
-    /* --- MB-1 experiment (UNCOMMENT to test; currently a known regression) ---
-    *(volatile unsigned *)SYS_WIFI_CLK_REG |= CLK_WIFI_FULL;
-    PR("[1] clkfull readback 0x%08X (expect 0xFFFFFFFF + engine stall)\n",
-       *(volatile unsigned *)SYS_WIFI_CLK_REG);
-    */
+        unsigned pwc = *(volatile unsigned *)RTC_DIG_PWC_REG;
+        unsigned iso = *(volatile unsigned *)RTC_DIG_ISO_REG;
+        if (pwc & (1u << 17)) *(volatile unsigned *)RTC_DIG_PWC_REG = pwc & ~(1u << 17);
+        if (iso & (1u << 28)) *(volatile unsigned *)RTC_DIG_ISO_REG = iso & ~(1u << 28);
 
-    /* ------------------------------------------------------------------
-     * STEP 2 — ROM ANALOG / MAC BRING-UP
-     * chip-i2c master, pbus work mode, TX power down, RX power up, RX sample
-     * clock, then the ROM PHY/analog register inits. All proven on silicon.
-     * ------------------------------------------------------------------ */
-    static unsigned char zero_table[1024];        /* empty phy_param target */
-    ((rom_void_t)ROM_I2CMST_REG_INIT)();          PR("[2] i2cmst_reg_init\n");
-    ((rom_void_t)ROM_PBUS_WORKMODE)();
-    ((rom_void_t)ROM_PBUS_XPD_TX_OFF)();
-    ((rom_u32_t)ROM_PBUS_XPD_RX_ON)(1u);
-    ((rom_u32_t)ROM_SET_RXCLK_EN)(1u);            PR("[2] pbus/xpd/rxclk done\n");
-    ((rom_param_t)ROM_PHY_PARAM_ADDR)(zero_table);
-    ((rom_void_t)ROM_PHY_WAKEUP_INIT)();
-    ((rom_void_t)ROM_PHY_REG_INIT)();
-    ((rom_u32_t)ROM_PHY_BBPLL_CAL)(0u);           PR("[2] phy_param/wakeup/reginit/bbpllcal\n");
-    ((rom_void_t)ROM_FE_REG_INIT)();
-    ((rom_void_t)ROM_AGC_REG_INIT)();
-    ((rom_void_t)ROM_BB_REG_INIT)();              PR("[2] fe/agc/bb reg_init done\n");
+        PR("[1] sysclk=0x%08X wifi_clk=0x%08X bb_cfg=0x%08X rst=0x%08X\n",
+           *(volatile unsigned *)SYS_SYSCLK_CONF_REG,
+           *(volatile unsigned *)SYS_WIFI_CLK_REG,
+           *(volatile unsigned *)SYS_WIFI_BB_CFG_REG,
+           *(volatile unsigned *)SYS_WIFI_RST_REG);
 
-    /* ------------------------------------------------------------------
-     * STEP 3 — BBPLL BIAS  (chip-i2c block 0x66)
-     * Mirrors libphy i2c_bbpll_set: program BBPLL bias regs 9/10, read them
-     * back. The conditional "reg5" trigger write HANGS bare-metal (MB-6) so we
-     * skip it. These masked writes are bench-verified to complete.
-     * ------------------------------------------------------------------ */
-    ci2c_wmask(BLK_BBPLL, 9, 3, 2, 3);
-    ci2c_wmask(BLK_BBPLL, 9, 5, 4, 2);
-    ci2c_wmask(BLK_BBPLL, 10, 1, 0, 1);
-    unsigned bb9  = ci2c_r(BLK_BBPLL, 9);
-    unsigned bb10 = ci2c_r(BLK_BBPLL, 10);
-    PR("[3] bbpll bias: reg9=0x%02X reg10=0x%02X (reg5 trigger SKIPPED, MB-6)\n",
-       bb9 & 0xff, bb10 & 0xff);
+        /* --------------------------------------------------------------
+         * STEP 2 — PHY_PARAM & ROM ANALOG / FE / AGC / BB INIT
+         * Load translated phy_param (ch1), initialize chip-i2c + ROM PHY,
+         * enable PBUS/RXCLK before FE/AGC/BB_REG_INIT so FE registers see
+         * active RX clocks on the very first boot pass.
+         * -------------------------------------------------------------- */
+        ((rom_void_t)ROM_I2CMST_REG_INIT)();
+        ((rom_param_t)ROM_PHY_PARAM_ADDR)(phy_param);
+        ((rom_void_t)ROM_PHY_WAKEUP_INIT)();
+        ((rom_void_t)ROM_PHY_REG_INIT)();
+        ((rom_u32_t)ROM_PHY_BBPLL_CAL)(0u);
+        ((rom_void_t)ROM_FE_REG_INIT)();
+        ((rom_void_t)ROM_AGC_REG_INIT)();
+        ((rom_void_t)ROM_BB_REG_INIT)();
+        PR("[2] phy/fe/agc/bb reg_init done (agc=0x%08X c0a4=0x%08X)\n",
+           *(volatile unsigned *)REG_AGC_FORCE, *(volatile unsigned *)0x6001c0a4u);
 
-    /* ------------------------------------------------------------------
-     * STEP 4 — RFPLL TUNING  (chip-i2c blocks 0x62/0x63)
-     * Program the SDM word for the target frequency, trigger calibration, poll
-     * for cal-done. Bench-verified: 2412 MHz -> SDM EB AB 2E, cal_done=1, PLL
-     * locks (status bits 3:2 == 0) when this runs on a clean bring-up.
-     * ------------------------------------------------------------------ */
-    unsigned mhz = 2412u;
-    unsigned char sdm[3];
-    sdm_digits(mhz, sdm);
-    ci2c_w(BLK_RFPLL, 11, 6);                     /* pre-writes (libphy E6)   */
-    ci2c_w(BLK_RFPLL, 2, 7);
-    ci2c_w(BLK_RFSDM, 0, 0x07);                   /* SDM latch write (E7)     */
-    ci2c_w(BLK_RFSDM, 3, sdm[0]);                 /* reg3 = MSB               */
-    ci2c_w(BLK_RFSDM, 4, sdm[1]);
-    ci2c_w(BLK_RFSDM, 5, sdm[2]);                 /* reg5 = LSB               */
-    ci2c_w(BLK_RFSDM, 0, 0x17);
-    ci2c_w(BLK_RFPLL, 0, 6);                      /* cal trigger (C1: 6,5,5,6)*/
-    ci2c_w(BLK_RFPLL, 0, 5);
-    ci2c_w(BLK_RFPLL, 0, 5);
-    ci2c_w(BLK_RFPLL, 0, 6);
-    int cal = 0;
-    for (int i = 0; i < 100; i++) {
-        if (ci2c_r(BLK_RFPLL, 7)) { cal = 1; break; }   /* cal-done (E8)      */
-        Delay_Us(20);
-    }
-    unsigned st = ci2c_r(BLK_RFPLL, 12);
-    PR("[4] rfpll %u: SDM=%02X %02X %02X cal=%d stat=%u (bits3:2=%u)%s\n",
-       mhz, sdm[0], sdm[1], sdm[2], cal, st, (st >> 2) & 3u,
-       (((st >> 2) & 3u) == 0u) ? " LOCKED" : " NOT-in-window (MB-7)");
+        /* --------------------------------------------------------------
+         * STEP 3 — BBPLL BIAS (chip-i2c block 0x66)
+         * Apply bias regs 9/10. Reg5 trigger is intentionally skipped
+         * (same as libphy i2c_bbpll_set when phy_bbpll_en_usb == 1) so
+         * the active 480 MHz CPU/USB clock is not disturbed.
+         * -------------------------------------------------------------- */
+        ci2c_wmask(BLK_BBPLL, 9, 3, 2, 3);
+        ci2c_wmask(BLK_BBPLL, 9, 5, 4, 2);
+        ci2c_wmask(BLK_BBPLL, 10, 1, 0, 1);
+        PR("[3] bbpll reg9=0x%02X reg10=0x%02X\n",
+           ci2c_r(BLK_BBPLL, 9) & 0xffu, ci2c_r(BLK_BBPLL, 10) & 0xffu);
 
-    /* ------------------------------------------------------------------
-     * STEP 5 — RX GAIN                            *** MISSING-BIT MB-3/MB-4 ***
-     * LORA32 (working, under IDF) forces manual gain code 65. The ROM
-     * rx_gain_force does NOT stick bare-metal (AGC_FORCE reads back 0), and
-     * libphy's set_rx_gain_table (which also runs IQ/DC cal) hangs. So there is
-     * NO working RX-gain path here. We attempt the ROM force anyway for the
-     * record; expect agc=0.
-     * ------------------------------------------------------------------ */
-    typedef void (*rom_gain_t)(unsigned, unsigned);
-    ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
-    ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
-    unsigned agc = *(volatile unsigned *)REG_AGC_FORCE;
-    PR("[5] rx gain force 65: AGC_FORCE=0x%08X forced=%u %s\n",
-       agc, (agc >> 23) & 1u,
-       ((agc >> 23) & 1u) ? "" : "<-- NO-STICK (MB-3); IQ/DC cal not run (MB-4)");
+        /* --------------------------------------------------------------
+         * STEP 4 — RFPLL TUNING (chip-i2c blocks 0x62/0x63)
+         * -------------------------------------------------------------- */
+        unsigned mhz = 2412u;
+        unsigned char sdm[3];
+        sdm_digits(mhz, sdm);
+        ci2c_w(BLK_RFPLL, 11, 6);
+        ci2c_w(BLK_RFPLL, 2, 7);
+        ci2c_w(BLK_RFSDM, 0, 0x07);
+        ci2c_w(BLK_RFSDM, 3, sdm[0]);
+        ci2c_w(BLK_RFSDM, 4, sdm[1]);
+        ci2c_w(BLK_RFSDM, 5, sdm[2]);
+        ci2c_w(BLK_RFSDM, 0, 0x17);
+        ci2c_w(BLK_RFPLL, 0, 6);
+        ci2c_w(BLK_RFPLL, 0, 5);
+        ci2c_w(BLK_RFPLL, 0, 5);
+        ci2c_w(BLK_RFPLL, 0, 6);
+        int cal = 0;
+        for (int i = 0; i < 100; i++) {
+            if (ci2c_r(BLK_RFPLL, 7)) { cal = 1; break; }
+            Delay_Us(20u);
+        }
+        unsigned st = ci2c_r(BLK_RFPLL, 12);
+        PR("[4] rfpll %u MHz: SDM=%02X %02X %02X cal=%d stat=%u (%s)\n",
+           mhz, sdm[0], sdm[1], sdm[2], cal, st,
+           (((st >> 2) & 3u) == 0u) ? "LOCKED" : "UNLOCKED");
 
-    /* ------------------------------------------------------------------
-     * STEP 6 — DUMP ENGINE CAPTURE
-     * Fill the bank with sentinel, hand the bank to the engine, configure the
-     * RX I/Q lane, arm RUN, pulse TRIGGER (bit19), wait for DONE (bit18).
-     * This exact sequence matches LORA32's working capture() (CONFIG 0xC2040,
-     * DONE=bit18, TRIGGER=bit19); rate bits make no difference (tested 0/15/16).
-     * ------------------------------------------------------------------ */
-    volatile unsigned *bank = (volatile unsigned *)IQ_BANK;
-    volatile unsigned *ctrl = (volatile unsigned *)DUMP_CTRL_REG;
-    volatile unsigned *lane = (volatile unsigned *)DUMP_LANE_REG;
-    volatile unsigned *own  = (volatile unsigned *)SRAM_OWNER_REG;
+        /* --------------------------------------------------------------
+         * STEP 5 — BASEBAND INIT, PBUS RX ARM & RX GAIN FORCE
+         * Re-apply ram_bb_reg_init / phy_chan_dump_cfg, arm PBUS+RXCLK,
+         * and force RX gain LAST (since ROM_PBUS_WORKMODE resets 0x6001c02c).
+         * -------------------------------------------------------------- */
+        *(volatile unsigned *)SYS_WIFI_BB_CFG_REG |= 2u;
+        *(volatile unsigned *)SYS_WIFI_CFG2_REG   |= 0x20000u;
+        *(volatile unsigned *)REG_BB_TOP           = 0x117u;
+        *(volatile unsigned *)REG_BB_CC48          = 0x170433afu;
+        *(volatile unsigned *)REG_BB_C400         |= 0x6000u;
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
+        Delay_Us(4000u); /* ~1 ms settle before prepare_rx_chain */
+        prepare_rx_chain();
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
+        PR("[5] bb_top=0x%08X cc48=0x%08X agc=0x%08X fe_0c0=0x%08X\n",
+           *(volatile unsigned *)REG_BB_TOP,
+           *(volatile unsigned *)REG_BB_CC48,
+           *(volatile unsigned *)REG_AGC_FORCE,
+           *(volatile unsigned *)0x600060c0u);
 
-    for (unsigned i = 0; i < BANK_WORDS; i++) bank[i] = SENTINEL;
-    unsigned saved = *own;
-    *own = (saved & ~0xfu) | 4u;                  /* grant bank to engine     */
-    *ctrl = 0u;
-    *lane = 0x000c2040u;                          /* RX I/Q lane              */
-    unsigned c = 0x80000000u | (BANK_WORDS & 0x3fffu);   /* RUN | count       */
-    *ctrl = c;
-    PR("[6] engine armed ctrl=0x%08X; triggering...\n", c);
-    *ctrl = c | (1u << 19);                       /* TRIGGER pulse            */
-    *ctrl = c;
-    int done = 0;
-    for (unsigned i = 0; i < 2000000u; i++) {     /* bounded poll (~seconds)  */
-        if ((*ctrl & (1u << 18)) != 0u) { done = 1; break; }
-    }
-    *ctrl = 0u;
-    *own = saved;
+        /* --------------------------------------------------------------
+         * STEP 6 — WDEV DUMP ENGINE CAPTURE (Bank 1 @ 0x3FCC0000, gain=65)
+         * -------------------------------------------------------------- */
+        volatile unsigned *bank = (volatile unsigned *)IQ_BANK;
+        volatile unsigned *bank_ac = (volatile unsigned *)IQ_BANK_AC;
+        int done65 = run_capture(BANK_WORDS, bank);
+        PR("[6] capture(gain=65): done=%d words[0..7]:", done65);
+        for (unsigned i = 0; i < 8u; i++) PR(" %08X", bank[i]);
+        PR("\n");
+        print_iq_stats("gain=65", bank, bank_ac, BANK_WORDS);
+        /* --------------------------------------------------------------
+         * STEP 7 — GAIN SWAP CHECK (gain=20, then restore gain=65)
+         * -------------------------------------------------------------- */
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 20u);
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 20u);
+        Delay_Us(2000u);
+        int done20 = run_capture(BANK_WORDS, bank);
+        PR("[7] capture(gain=20, agc=0x%08X): done=%d words[0..3]: %08X %08X %08X %08X\n",
+           *(volatile unsigned *)REG_AGC_FORCE, done20,
+           bank[0], bank[1], bank[2], bank[3]);
+        print_iq_stats("gain=20", bank, bank_ac, BANK_WORDS);
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
+        ((rom_gain_t)ROM_RX_GAIN_FORCE)(1u, 65u);
 
-    /* ------------------------------------------------------------------
-     * STEP 7 — REPORT
-     * ------------------------------------------------------------------ */
-    unsigned first = bank[0], last = bank[BANK_WORDS - 1u];
-    unsigned changed = 0;
-    for (unsigned i = 0; i < BANK_WORDS; i++)
-        if (bank[i] != SENTINEL) { changed++; }
-    PR("\n=== RESULT ===\n");
-    PR("done=%d  ctrl=0x%08X\n", done, *ctrl);
-    PR("first=0x%08X last=0x%08X  non-sentinel words=%u/%u\n",
-       first, last, changed, BANK_WORDS);
-    if (done && changed)
-        PR(">>> CAPTURE WORKS — samples landed.\n");
-    else
-        PR(">>> NO SAMPLES (done=0 / bank all sentinel). This is the bug this\n"
-           ">>> file reproduces. Hardware is healthy (proven under IDF). See the\n"
-           ">>> MISSING-BIT index — MB-1 (clocks) and MB-5 (BB/ADC sample enable)\n"
-           ">>> are where we most want help.\n");
-
-    Delay_Us(3000000u);   /* pause 3 s, then repeat the whole bring-up */
+        Delay_Us(3000000u);
     }
     return 0;
 }
