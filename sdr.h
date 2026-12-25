@@ -12,11 +12,13 @@
  * them, so every image self-reports its configuration — bench iteration
  * without guesswork) -------------------------------------------------------
  *   FUNSDR_SDR_LOGS            1 = fun_printf("[sdr] ...") diagnostics on.
- *   FUNSDR_SDR_UNVERIFIED_ROM  1 (default) = sdr_radio.c may call the UNVERIFIED
- *                              ROM PHY init entries through their best-effort
- *                              wrappers; 0 = call none. Umbrella for the four
- *                              bisection knobs below (first-bench crashes made
- *                              per-call control necessary; see sdr_radio.c).
+ *   FUNSDR_SDR_UNVERIFIED_ROM  0 (default) = sdr_radio.c calls NONE of the
+ *                              UNVERIFIED ROM PHY init entries; 1 = it may call
+ *                              them via the best-effort wrappers. Umbrella for
+ *                              the four bisection knobs below. Default 0: the
+ *                              hardware-verified bring-up is phyinit (sdr_phy.c);
+ *                              the legacy ROM-init path first-bench crashed (see
+ *                              sdr_radio.c) and is opt-in for bisection only.
  *   FUNSDR_ROM_I2CMST_INIT     chip-i2c master config tables (rom_i2cmst_reg_init)
  *   FUNSDR_ROM_WAKEUP_INIT     PHY wake path (rom_phy_wakeup_init)
  *   FUNSDR_ROM_REG_INIT        PHY register tables (rom_phy_reg_init)
@@ -31,7 +33,7 @@
 #define FUNSDR_SDR_LOGS 0
 #endif
 #ifndef FUNSDR_SDR_UNVERIFIED_ROM
-#define FUNSDR_SDR_UNVERIFIED_ROM 1
+#define FUNSDR_SDR_UNVERIFIED_ROM 0
 #endif
 #ifndef FUNSDR_SDR_RX_GAIN_FORCE
 #define FUNSDR_SDR_RX_GAIN_FORCE 0

@@ -1,0 +1,71 @@
+/*
+ * FunSDR — hardware-verified PHY bring-up + Bank-1 snapshot capture.
+ *
+ * Port of tools/funsdr-phy-probe.c (probe v2, commit d51157a): the sequence
+ * that produced done=1 / 4096-of-4096 non-sentinel words on real silicon
+ * (ESP32-S3 QFN56 rev v0.2). Deliberately independent of the legacy
+ * sdr_radio.c/sdr_rx.c path (0x3fcd0000 bank + unverified ROM wrappers):
+ * this module hardcodes the proven Bank-1 (0x3fcc0000, SRAM owner bit 1)
+ * recipe and reuses only the bench-verified sdr_rfpll_program() from
+ * sdr_tune.c for the LO. Opt-in and bench-safe — the boot path is untouched.
+ *
+ * Usage: sdr_phy_init(mhz) once (console: `phyinit [mhz]`), then
+ * sdr_phy_capture() any number of times (console: `capture [words] [gain]`).
+ * Re-running sdr_phy_init() is safe (every write is absolute).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Bank 1: 64 KiB at 0x3fcc0000 (maps to IRAM 0x403B0000, which esp32fun
+ * leaves free — Bank 2 at 0x3fcd0000 collides with the firmware .text).
+ * The lower half holds the raw dump words; the upper half (+0x4000) holds
+ * the DC-removed AC samples. 4096 words keeps both halves disjoint. */
+#define SDR_PHY_BANK        0x3fcc0000u
+#define SDR_PHY_BANK_AC     (SDR_PHY_BANK + 0x4000u)
+#define SDR_PHY_BANK_WORDS  4096u
+
+/* RX gain index the verified bring-up forces (probe v2 STEP 5/6) and the
+ * largest calibrated low-table index on S3 (ESPARGOS burst_gain.h). */
+#define SDR_PHY_INIT_GAIN   65u
+#define SDR_PHY_GAIN_MAX    82u
+
+/* Default bring-up channel: Wi-Fi ch 1, the probe's verified frequency. */
+#define SDR_PHY_DEFAULT_MHZ 2412u
+
+typedef struct {
+    uint32_t done;             /* 1 when the dump engine set DONE */
+    uint32_t captured;         /* words different from the sentinel */
+    uint32_t diffs;            /* adjacent-word changes (engine writing) */
+    int32_t  dc_i, dc_q;       /* removed DC means (rounded) */
+    int32_t  i_min, i_max;     /* AC I span */
+    int32_t  q_min, q_max;     /* AC Q span */
+    int32_t  i_avg, q_avg;     /* AC means */
+    uint32_t gain_echo;        /* bits[27:20] of the last word: active gain */
+} sdr_phy_capture_t;
+
+/* Full verified bring-up at mhz (SDR_FREQ_MIN_MHZ..SDR_FREQ_MAX_MHZ).
+ * Prints the per-step readbacks ([1]..[5]) like the probe did. Returns
+ * FUNSDR_OK when the sequence completed (the ROM calls cannot fail) or
+ * FUNSDR_EBAND outside the tuning window. RFPLL lock state is reported by
+ * sdr_phy_locked(): the sequence completes either way — with the LO off the
+ * engine still dumps (noise) samples. Sub-2210 MHz frequencies need the
+ * 5/6 LO divider fold (sdr_tune.c) and are NOT covered by the probe; the
+ * PLL will simply report UNLOCKED there. */
+int  sdr_phy_init(uint32_t mhz);
+
+bool     sdr_phy_up(void);     /* sdr_phy_init() completed at least once */
+bool     sdr_phy_locked(void); /* RFPLL VCO inside its window after last init */
+uint32_t sdr_phy_freq(void);   /* LO frequency of the last init, MHz */
+
+/* One snapshot: force gain (double-force + settle, probe STEP 7 form), run
+ * the dump engine for `words` (1..SDR_PHY_BANK_WORDS), remove the DC offset
+ * into the bank's upper half and fill *out with the stats. Requires
+ * sdr_phy_init() first (else FUNSDR_ENODEV); FUNSDR_ETIMEOUT when the
+ * engine never sets DONE (out->done == 0, remaining fields zero). Phy
+ * captures are NOT counted in sdr_get_stats() (legacy-path counters). */
+int  sdr_phy_capture(uint32_t words, uint32_t gain, sdr_phy_capture_t *out);

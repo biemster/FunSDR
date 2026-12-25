@@ -178,13 +178,15 @@ int sdr_init(void)
     int ret = sdr_radio_up();
     if (ret != FUNSDR_OK) return ret;
 
-#if FUNSDR_SKIP_TUNE
-    /* Bench-diagnostic mode (sdr.h): analog bring-up only — the console
-     * comes up even if the PLL seed/tune path would fault, so `probe` and
-     * `peek` can inspect the radio live. sdr_ready stays false: capture/TX
-     * commands report FUNSDR_ENODEV until a full build is reflashed. */
+#if FUNSDR_SKIP_TUNE || !FUNSDR_SDR_UNVERIFIED_ROM
+    /* The legacy PLL seed/tune runs over chip-i2c, which only the unverified
+     * ROM path (FUNSDR_SDR_UNVERIFIED_ROM, off by default) initializes. With
+     * that path off the tune would fault, so it is skipped and the console comes
+     * up; the hardware-verified bring-up is `phyinit` (sdr_phy.c). FUNSDR_SKIP_TUNE
+     * forces the same skip with the legacy path on, as a bench diagnostic.
+     * sdr_ready stays false either way: legacy radio commands report ENODEV. */
     sdr_ready = false;
-    SDR_LOGW("SKIP_TUNE: radio up, PLL seed/tune skipped\n");
+    SDR_LOGW("boot: legacy PLL seed/tune skipped — run 'phyinit' (verified bring-up)\n");
     return FUNSDR_OK;
 #else
     sdr_pll_seed();          /* anchor the direct-PLL model (sdr_tune.c) */

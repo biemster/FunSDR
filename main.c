@@ -25,6 +25,7 @@ extern void fun_usb_flush(void);
 
 #include "funsdr.h"
 #include "sdr.h"
+#include "sdr_phy.h"
 #include "rateconv.h"
 #include "lora_modem.h"
 #include "lora_internal.h" /* streaming RX API: lora_rx_start/block/... */
@@ -190,6 +191,8 @@ static void shell_print_help(void)
         "phywakeup             run ROM PHY wakeup method (experiment)\n"
         "phyreginit            run ROM PHY register-init method (experiment)\n"
         "phybbpll [0|1]        run ROM BBPLL calibration (experiment)\n"
+        "phyinit [mhz]         hardware-verified PHY bring-up (default 2412)\n"
+        "capture [n] [gain]    Bank-1 snapshot + IQ stats (needs phyinit)\n"
         "ringtest              step-wise ring-start crash isolation (debug)\n"
         "snaptest [n]          step-wise snapshot capture, NoModem sequence\n"
         "modemreset            pulse modem reset (IDF power-domain step)\n"
@@ -625,6 +628,72 @@ static void cmd_phybbpll(char **argv, int argc)
     fun_printf("bbpllcal: returned\n");
 }
 
+/* ---- Hardware-verified PHY bring-up + Bank-1 capture (probe v2 port) -------
+ * `phyinit` runs the sequence that produced done=1 / 4096-of-4096 words on
+ * real silicon (tools/funsdr-phy-probe.c, commit d51157a; sdr_phy.c), then
+ * `capture` snapshots with IQ stats. Opt-in and bench-safe: the boot path
+ * and the legacy bank-2 commands above/below are untouched. */
+static void cmd_phyinit(char **argv, int argc)
+{
+    uint32_t mhz = SDR_PHY_DEFAULT_MHZ;
+    if (argc >= 2 && !parse_u32(argv[1], &mhz)) {
+        fun_printf("usage: phyinit [mhz]\n");
+        return;
+    }
+    if (mhz < SDR_FREQ_MIN_MHZ || mhz > SDR_FREQ_MAX_MHZ) {
+        fun_printf("phyinit: %u MHz outside %u..%u\n", (unsigned)mhz,
+                   (unsigned)SDR_FREQ_MIN_MHZ, (unsigned)SDR_FREQ_MAX_MHZ);
+        return;
+    }
+    sdr_phy_init(mhz); /* prints [1]..[5] + up/locked status itself */
+}
+
+static void cmd_capture(char **argv, int argc)
+{
+    uint32_t words = SDR_PHY_BANK_WORDS;
+    uint32_t gain  = SDR_PHY_INIT_GAIN;
+    if ((argc >= 2 && !parse_u32(argv[1], &words)) ||
+        (argc >= 3 && !parse_u32(argv[2], &gain))) {
+        fun_printf("usage: capture [words [gain]]\n");
+        return;
+    }
+    if (words == 0u || words > SDR_PHY_BANK_WORDS) {
+        fun_printf("capture: words must be 1..%u (Bank 1 half)\n",
+                   (unsigned)SDR_PHY_BANK_WORDS);
+        return;
+    }
+    if (gain > SDR_PHY_GAIN_MAX) {
+        fun_printf("capture: gain %u above calibrated max %u\n",
+                   (unsigned)gain, (unsigned)SDR_PHY_GAIN_MAX);
+        return;
+    }
+    sdr_phy_capture_t cap;
+    int r = sdr_phy_capture(words, gain, &cap);
+    if (r == FUNSDR_ENODEV) {
+        fun_printf("capture: PHY not up — run 'phyinit' first\n");
+        return;
+    }
+    if (r == FUNSDR_ETIMEOUT) {
+        fun_printf("capture: engine timeout (done=0) after %u words\n",
+                   (unsigned)words);
+        return;
+    }
+    if (r != FUNSDR_OK) {
+        fun_printf("capture: error %d\n", r);
+        return;
+    }
+    fun_printf("capture(gain=%u): done=%u %u/%u words diffs=%u dc=(%d,%d) echo=%u\n",
+               (unsigned)gain, (unsigned)cap.done, (unsigned)cap.captured,
+               (unsigned)words, (unsigned)cap.diffs,
+               (int)cap.dc_i, (int)cap.dc_q, (unsigned)cap.gain_echo);
+    fun_printf("I_ac: min=%d max=%d span=%d avg=%d\n",
+               (int)cap.i_min, (int)cap.i_max,
+               (int)(cap.i_max - cap.i_min), (int)cap.i_avg);
+    fun_printf("Q_ac: min=%d max=%d span=%d avg=%d\n",
+               (int)cap.q_min, (int)cap.q_max,
+               (int)(cap.q_max - cap.q_min), (int)cap.q_avg);
+}
+
 /* ---- Bench debug: isolate the ring-start crash ----------------------------
  * Steps the exact sdr_ring_start sequence with a flushed print after every
  * stage (and .bss touches between), so the console shows precisely which
@@ -773,6 +842,8 @@ static void run_command(char *line)
     else if (!fu_strcmp(argv[0], "phywakeup")) cmd_phywakeup(argv, argc);
     else if (!fu_strcmp(argv[0], "phyreginit")) cmd_phyreginit(argv, argc);
     else if (!fu_strcmp(argv[0], "phybbpll")) cmd_phybbpll(argv, argc);
+    else if (!fu_strcmp(argv[0], "phyinit")) cmd_phyinit(argv, argc);
+    else if (!fu_strcmp(argv[0], "capture")) cmd_capture(argv, argc);
     else if (!fu_strcmp(argv[0], "ringtest")) cmd_ringtest(argv, argc);
     else if (!fu_strcmp(argv[0], "snaptest")) cmd_snaptest(argv, argc);
     else if (!fu_strcmp(argv[0], "modemreset")) cmd_modemreset(argv, argc);
