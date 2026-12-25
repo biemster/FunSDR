@@ -192,6 +192,18 @@ static void sdr_phy_prepare_rx_chain(void)
     sdr_busy_wait_us(12000u);
 }
 
+/* Public re-arm for the TX path (sdr_phy_tx_finish): bring the chain back to
+ * the exact bring-up state — workmode + RX xpd/clock + 12 ms settle, then the
+ * gain force (workmode resets AGC_FORCE; captures re-force anyway, but
+ * leaving the chain at the bring-up gain keeps `capture` behaving identically
+ * whether or not a TX happened in between). The RFPLL is untouched: probe
+ * finding — workmode after PLL does not disturb a locked LO. */
+void sdr_phy_restore_rx(void)
+{
+    sdr_phy_prepare_rx_chain();
+    sdr_phy_force_gain(SDR_PHY_INIT_GAIN);
+}
+
 /* Hand Bank 1 to the dump engine, run one snapshot, hand it back.
  * Verbatim probe run_capture() (Bank 1 + owner bit 1; the legacy Bank-2
  * recipe traps under esp32fun — probe finding #7). */

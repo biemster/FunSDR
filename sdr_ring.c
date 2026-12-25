@@ -205,14 +205,16 @@ int sdr_set_rx_lpf(int code)
     return FUNSDR_OK;
 }
 
-/* ---- TX session wrappers (16 MS/s DAC path) --------------------------------
+/* ---- TX session wrappers (legacy Bank-2 path) ------------------------------
  * sdr_tx.c owns the DAC front end and bank mechanics; these wrappers add the
- * 16 MS/s rate option NoModem's enum also lists (ESP_SDR_RATE_16MSPS). The
- * DAC trigger register mirrors the dump control layout, where bit 16 selects
- * the 16 MS/s path — but NoModem's S3 DAC code only proves bit 15 = 80 MS/s
- * and bit-clear = 40 MS/s.
- * TODO(hardware-validation): confirm bit 16 on 0x60033d64 selects 16 MS/s;
- * if the DAC refuses, fall back to 40 MS/s chunks (see README). */
+ * "16 MS/s" rate option NoModem's enum also lists (ESP_SDR_RATE_16MSPS).
+ * RESOLVED (zsdr measured, 10-dump-and-dac-engine.md): the DAC has no 16 MS/s
+ * rate — trigger bit 15 = 80 MS/s, clear = 40 MS/s, and bit 16
+ * (SDR_DUMP_CTRL_16MSPS) is inert on the DAC side. sdr_tx_fire16() sets bit
+ * 16 but ran at 40 MS/s all along; the name is a historical artifact. LoRa TX
+ * now goes through the verified phy path (sdr_phy_tx.h, 40 MS/s, Bank 1);
+ * this legacy path fires Bank 2 (0x3fcd0000), which collides with .text under
+ * esp32fun, and is gated behind sdr_ready (off by default). */
 int sdr_tx_prepare(void)
 {
     return sdr_dac_begin();

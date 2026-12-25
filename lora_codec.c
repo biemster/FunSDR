@@ -254,6 +254,25 @@ uint32_t lora_tx_sample_count(const lora_params_t *p, uint32_t len)
     return full * (1u << p->sf) + LORA_DOWNCHIRP_SAMPLES;
 }
 
+/* Largest clean TX prefix that fits one 40 MS/s bank burst: 1638 baseband
+ * samples (16380 words at x10). Sync (2 symbols) + 2.25 downchirps take
+ * 5.25 symbols, so the preamble is capped at LORA_TX_PREFIX_MAX_PRE (8) —
+ * at the default the prefix is 1568 samples = 15680 words. A full INFO19
+ * frame needs at least 26.25 symbols (pre 4 + sync 2 + header 8 + two
+ * 5-symbol blocks + downchirp) = 3360 samples and can never fit a single
+ * pass; full-packet TX needs staged multi-bank fire (TODO(hardware-
+ * validation), sdr_phy_tx.h). The caller interpolates this many leading
+ * samples of lora_encode()'s output — a frame starts with its preamble, so
+ * truncation is structurally clean (the FIR taper ends the burst). */
+uint32_t lora_tx_prefix_sample_count(const lora_params_t *p)
+{
+    if (!p) return 0;
+    if (p->sf != LORA_SF_DEFAULT) return 0;  /* SF7-only codec */
+    unsigned pre = tx_preamble(p);
+    if (pre > LORA_TX_PREFIX_MAX_PRE) pre = LORA_TX_PREFIX_MAX_PRE;
+    return ((uint32_t)pre + 2u) * (1u << p->sf) + LORA_DOWNCHIRP_SAMPLES;
+}
+
 int lora_encode(const lora_params_t *p, const uint8_t *payload, uint32_t len,
                 int16_t *out_i, int16_t *out_q, uint32_t max_samples, uint32_t *n_samples)
 {

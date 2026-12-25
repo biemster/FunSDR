@@ -64,7 +64,7 @@ freq <mhz>            set LO frequency (700..2600 MHz)
 xtal <ppb>            crystal correction, ppb (-200..200)
 lpf <code|-1>         RX analog LPF code (0 widest..63 narrowest, -1 auto)
 lora info             show PHY parameters
-lora tx <text>        encode + transmit one LoRa-style burst (<= ~8 bytes)
+lora tx <text>        encode + transmit a LoRa-style burst (prefix-only for now)
 lora rx               stream-decode ~3 s and report
 lora monitor          continuous decode until 'q'
 lte scan <m1> [m2] [step_khz]   scan LTE downlink (PSS/SSS)
@@ -76,10 +76,10 @@ reboot                reset the chip
 Examples:
 
 ```
-fun> freq 2437
-LO set to 2437 MHz
+fun> phyinit 2437
+phy up: 2437 MHz, gain 65, RFPLL LOCKED — 'capture [n] [gain]' snapshots
 fun> lora tx hi
-TX 2 bytes as 2xxx samples -> xxxxDAC words @16 MS/s, 2437 MHz
+TX 2 bytes @ 2437 MHz: full frame 2xxx samples = 2xxxx words @40 MS/s exceeds the 16380-word burst; emitted prefix 1568 samples -> 15680 words (392 us): preamble+sync+downchirp
 fun> lte scan 2110 2170 1000
 scanning 2110..2170 MHz step 1000 kHz (downlink only)...
 scan done: 1 cell(s)
@@ -110,19 +110,24 @@ control, RX/TX clocks, …) at the fixed addresses Espressif's own ROM linker
 fragment publishes — see `sdr_rom.h`. No SDK involved: the functions are
 called through typed pointers at literal addresses, the ESP32fun way.
 
-TX plays computed I/Q samples into the radio's DAC (`sdr_tx.c`, ported from
-NoModem's `esp_sdr_tx.c`), which is what makes LoRa bursts and LTE test
-preambles possible without any radio chip.
+TX plays computed I/Q samples into the radio's DAC. The verified path is
+`sdr_phy_tx.c`: a Bank-1 session at the DAC's real 40 MS/s rate (zsdr
+measured — there is no 16 MS/s DAC rate), riding the `phyinit` LO with the
+RFPLL locked. The legacy `sdr_tx.c` session (NoModem port, Bank 2) stays
+gated off by default. LoRa bursts and LTE test preambles need no radio
+chip.
 
 ## Rate conversion
 
 The dump engine runs at 16/40/80 MS/s; the air-interface DSPs want much
-slower rates. FunSDR's `rateconv.c` bridges them with integer factors on the
-16 MS/s clock (the rate INFO19's hardware-validated modem ring ran at):
+slower rates. FunSDR's `rateconv.c` bridges them with integer factors: RX and
+LTE ride the 16 MS/s capture clock (the rate INFO19's hardware-validated
+modem ring ran at), LoRa TX goes up to the DAC's real 40 MS/s (there is no
+16 MS/s DAC rate — zsdr measured):
 
 ```
 LoRa RX:  ring @16 MS/s ──÷4 boxcar──▶ 4 MS/s ──▶ lora_rx (128 samp/symbol)
-LoRa TX:  lora_encode @4 MS/s ──×4 zero-stuff + 64-tap FIR──▶ 16 MS/s DAC words
+LoRa TX:  lora_encode @4 MS/s ──×10 zero-stuff + 64-tap FIR──▶ 40 MS/s DAC words (Bank 1)
 LTE:      snapshot @16 MS/s (1.0 ms) ──×3/25 resampler──▶ 1.92 MS/s ──▶ PSS/SSS
 ```
 
@@ -132,9 +137,13 @@ LTE:      snapshot @16 MS/s (1.0 ms) ──×3/25 resampler──▶ 1.92 MS/s �
   self-consistent at this rate. The ÷4 boxcar is INFO19's own decimation
   stage (`modem_decoder_native`); its 8-phase NCO mix is omitted because
   FunSDR tunes zero-IF via `sdr_tune()`/fast-lock.
-- **Burst budget:** a 16380-word DAC burst is 1.024 ms ≈ 32 chirp symbols —
-  preamble + header + ~8 payload bytes (INFO19-style short messages; longer
-  text needs app-layer fragmentation, future work).
+- **Burst budget:** the DAC runs at 40 MS/s (no 16 MS/s rate exists — trigger
+  bit 15 = 80 MS/s, clear = 40; zsdr measured), so a 16380-word burst is
+  409.5 µs ≈ 12.8 chirp symbols — less than any full INFO19 frame (≥ 26.25
+  symbols = 3360 baseband samples = 33600 words at ×10). One pass emits the
+  largest clean prefix that fits (preamble + sync + downchirp = 1568 samples
+  → 15680 words, 392 µs at pre=8); full-packet TX needs staged multi-bank
+  fire (future work — architecture.md §12b).
 - **LTE** keeps NoModem's exact-integer 1.92 MS/s grid (128-sample OFDM
   symbols, 9-sample CP) via a 3-phase ×3/25 rational resampler that reads the
   capture bank in place — no full-rate staging buffer.
@@ -143,10 +152,12 @@ LTE:      snapshot @16 MS/s (1.0 ms) ──×3/25 resampler──▶ 1.92 MS/s �
   first null sits at 4 MHz and the chirp's ~21 dB processing gain covers the
   rest. On real hardware, narrow the RX LPF (`lpf 63`) in quiet bands and
   verify the TX image leak (≥ ~25 dB down, outside the band) on a spectrum
-  analyzer. The ×4 TX interpolation runs on a 16 MS/s DAC — NoModem's rate
-  enum lists 16 MS/s but its S3 code only proves 80/40; bit 16 on the DAC
-  trigger mirror is inferred from the RX layout and flagged
-  `TODO(hardware-validation)` in `sdr_ring.c`.
+  analyzer. The ×10 TX interpolation runs on the DAC's real 40 MS/s rate
+  (zsdr measured: bit 15 = 80 MS/s, clear = 40; bit 16 is inert on the DAC
+  side — the old "16 MS/s" premise is resolved); the near-image case is
+  unchanged from the ×4 design it replaces (same normalized cutoff), the far
+  images move out to 34–38 MHz where the FIR has more room. Verify the leak
+  (≥ ~25 dB down) on a spectrum analyzer.
 
 ## Project layout
 

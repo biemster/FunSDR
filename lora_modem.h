@@ -41,6 +41,12 @@ int  lora_encode(const lora_params_t *p, const uint8_t *payload, uint32_t len,
 /* Upper bound on samples lora_encode() can emit for a payload length. */
 uint32_t lora_tx_sample_count(const lora_params_t *p, uint32_t len);
 
+/* Samples in the largest clean TX prefix that fits one 40 MS/s bank burst
+ * (preamble capped at 8 symbols + 2 sync + 2.25 downchirp = 1568). Interpolate
+ * that many leading samples of lora_encode()'s output; a full frame needs
+ * staged multi-bank fire (see sdr_phy_tx.h). */
+uint32_t lora_tx_prefix_sample_count(const lora_params_t *p);
+
 /* Demodulate one captured burst. i/q are the samples captured at the LO
  * (n samples, n <= SDR_CAPTURE_MAX). On success fills payload/len and
  * returns FUNSDR_OK with rssi/snr estimates in *rssi_db / *snr_db (may be

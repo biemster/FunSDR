@@ -61,6 +61,12 @@
 #define LORA_TX_PRE_DEFAULT     8u    /* INFO19 preamble: 8 upchirps */
 #define LORA_TX_PRE_MIN         4u    /* RX needs 3 hits + margin */
 #define LORA_TX_PRE_MAX         32u
+/* Preamble cap for the single-burst TX prefix (lora_tx_prefix_sample_count):
+ * one 40 MS/s bank burst is 16380 words = 1638 baseband samples at x10;
+ * sync (2 symbols) + 2.25 downchirps (288 samples) leave 1350 samples for
+ * preamble+sync, i.e. (pre + 2) * 128 <= 1350 -> pre <= 8. The default 8
+ * therefore fits exactly (1568 samples = 15680 words). */
+#define LORA_TX_PREFIX_MAX_PRE  8u
 #ifndef LORA_TX_AMPLITUDE
 /* Q15 amplitude of emitted TX samples. INFO19 drove the DAC with IQ10
  * amplitude 180 of 511 (35.2% full scale); 11500/32767 = 35.1% of int16. */

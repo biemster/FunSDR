@@ -152,16 +152,19 @@ int  sdr_tx(const int16_t *i, const int16_t *q, uint32_t n);
  * return the front end to RX. Blocking for the duration of the burst.
  * SAMPLE RANGE: IQ10 — |v| <= 512 (the DAC word packs the low 10 bits;
  * NoModem convention, callers pre-scale: Q15 -> IQ10 is v >> 6). n is capped
- * by the bank (16380 words). For the LoRa 16 MS/s path use the session
- * wrappers below with rateconv_lora_tx16()-packed bank words instead. */
+ * by the bank (16380 words). LoRa TX now goes through the verified phy path
+ * (sdr_phy_tx.h: 40 MS/s, Bank 1); this legacy path fires Bank 2
+ * (0x3fcd0000), which collides with .text under esp32fun. */
 
-/* TX session at 16 MS/s (the LoRa rate; NoModem's enum also lists it).
- * Sequence: sdr_tx_prepare() -> write packed words into the capture bank
- * (SDR_BANK_ADDR, CPU-owned between prepare and fire) -> sdr_tx_fire16(n)
- * -> sdr_tx_finish(). sdr_tx_fire16 expects IQ10-packed words (I bits 9:0,
- * Q bits 19:10) — rateconv_lora_tx16() produces exactly that.
- * TODO(hardware-validation): bit 16 on the DAC trigger mirror selecting
- * 16 MS/s is inferred from the RX-side layout; NoModem proves 80/40 only. */
+/* Legacy TX session (gated behind sdr_ready, off by default; the LoRa path is
+ * sdr_phy_tx_*()). Sequence: sdr_tx_prepare() -> write packed words into the
+ * capture bank (SDR_BANK_ADDR, CPU-owned between prepare and fire) ->
+ * sdr_tx_fire16(n) -> sdr_tx_finish(). sdr_tx_fire16 expects IQ10-packed
+ * words (I bits 9:0, Q bits 19:10).
+ * RESOLVED (zsdr measured, 10-dump-and-dac-engine.md): the DAC has no 16 MS/s
+ * rate — trigger bit 15 = 80 MS/s, clear = 40 MS/s; bit 16 is inert on the
+ * DAC side. sdr_tx_fire16() sets bit 16 but ran at 40 MS/s all along; the
+ * name is a historical artifact. */
 int  sdr_tx_prepare(void);
 int  sdr_tx_fire16(uint32_t words);
 void sdr_tx_finish(void);

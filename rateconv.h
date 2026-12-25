@@ -11,11 +11,14 @@
  *             (the ÷4 boxcar is INFO19 modem_decoder_native's own decimator;
  *             its 8-phase NCO mix is omitted — FunSDR tunes zero-IF via
  *             sdr_tune()/fast-lock instead).
- *   LoRa TX:  lora_encode @4 MS/s -> x4 zero-stuff + 64-tap FIR -> packed
- *             IQ10 DAC words @16 MS/s -> sdr_tx_fire16() bank burst.
- *             A full 16380-word burst is 1.024 ms = ~32 chirp symbols,
- *             enough for preamble+header+~8 payload bytes (INFO19-style
- *             short messages; longer text needs app-layer fragmentation).
+ *   LoRa TX:  lora_encode @4 MS/s -> x10 zero-stuff + 64-tap FIR -> packed
+ *             IQ10 DAC words @40 MS/s -> sdr_phy_tx_fire() Bank-1 burst.
+ *             The DAC has no 16 MS/s rate (zsdr measured: bit 15 = 80 MS/s,
+ *             clear = 40 MS/s), so a full 16380-word burst is 409.5 us =
+ *             12.8 chirp symbols — less than any full INFO19 frame (>= 26.25
+ *             symbols). One pass emits the preamble+sync+downchirp prefix
+ *             (lora_tx_prefix_sample_count()); full packets need staged
+ *             multi-bank fire (TODO(hardware-validation), sdr_phy_tx.h).
  *   LTE:      snapshot @16 MS/s (16000 words = 1.0 ms) -> rational x3/25
  *             resampler -> 1.92 MS/s (lte_internal.h's exact-integer grid:
  *             128-sample OFDM symbols, 9-sample CP) -> lte_pss/lte_sss.
@@ -44,11 +47,11 @@ uint32_t rateconv_lora_decimate4(const int16_t *in_i, const int16_t *in_q,
                                  uint32_t n, int16_t *out_iq,
                                  uint32_t out_max);
 
-/* LoRa TX interpolator: x4 from 4 MS/s planar int16 Q15 content to 16 MS/s
+/* LoRa TX interpolator: x10 from 4 MS/s planar int16 Q15 content to 40 MS/s
  * packed DAC words (I bits 9:0, Q bits 19:10 — the sdr_tx word contract;
- * samples are scaled Q15->IQ10 by >>6 here). Zero-stuff + 64-tap FIR.
- * out_words receives up to out_max words (>= 4*n expected); returns the
- * number of words written. */
-uint32_t rateconv_lora_tx16(const int16_t *in_i, const int16_t *in_q,
+ * samples are scaled Q15->IQ10 by >>6 here). Zero-stuff + 64-tap FIR
+ * (cutoff 2.1 MHz at 40 MS/s). out_words receives up to out_max words
+ * (>= 10*n expected); returns the number of words written. */
+uint32_t rateconv_lora_tx40(const int16_t *in_i, const int16_t *in_q,
                             uint32_t n, uint32_t *out_words,
                             uint32_t out_max);

@@ -69,3 +69,9 @@ uint32_t sdr_phy_freq(void);   /* LO frequency of the last init, MHz */
  * engine never sets DONE (out->done == 0, remaining fields zero). Phy
  * captures are NOT counted in sdr_get_stats() (legacy-path counters). */
 int  sdr_phy_capture(uint32_t words, uint32_t gain, sdr_phy_capture_t *out);
+
+/* Re-arm the verified RX chain after a transmit session: the probe STEP-5
+ * form (PBUS workmode, TX xpd off, RX xpd on, RXCLK on, 12 ms settle) plus
+ * the bring-up gain force (workmode resets AGC_FORCE). Called by
+ * sdr_phy_tx_finish(); safe to call at any time — every write is absolute. */
+void sdr_phy_restore_rx(void);

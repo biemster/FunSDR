@@ -26,6 +26,7 @@ extern void fun_usb_flush(void);
 #include "funsdr.h"
 #include "sdr.h"
 #include "sdr_phy.h"
+#include "sdr_phy_tx.h"
 #include "rateconv.h"
 #include "lora_modem.h"
 #include "lora_internal.h" /* streaming RX API: lora_rx_start/block/... */
@@ -303,8 +304,14 @@ static void cmd_lora(char **argv, int argc)
         fun_printf("INFO19-style PHY: SF%u BW%u kHz CR%u preamble%u sym\n",
                    (unsigned)lora_params.sf, (unsigned)lora_params.bw_khz,
                    (unsigned)lora_params.cr, (unsigned)lora_params.preamble_sym);
-        fun_printf("LO: %u MHz (experimental, not Semtech-interoperable)\n",
-                   (unsigned)sdr_get_freq_mhz());
+        if (sdr_phy_up()) {
+            fun_printf("LO: %u MHz (phy, %s — experimental, not Semtech-interoperable)\n",
+                       (unsigned)sdr_phy_freq(),
+                       sdr_phy_locked() ? "locked" : "UNLOCKED");
+        } else {
+            fun_printf("LO: %u MHz (legacy path — experimental, not Semtech-interoperable)\n",
+                       (unsigned)sdr_get_freq_mhz());
+        }
         return;
     }
     if (argv[1][0] == 't' && argv[1][1] == 'x' && argv[1][2] == 0) {
@@ -323,14 +330,17 @@ static void cmd_lora(char **argv, int argc)
             fun_printf("payload must be 1..%u bytes\n", (unsigned)LORA_PAYLOAD_MAX);
             return;
         }
-        /* Burst budget: x4 interpolation -> 4n packed DAC words must fit the
-         * 16380-word bank (1.024 ms of RF at 16 MS/s ~= 32 chirp symbols:
-         * preamble + header + ~8 payload bytes, INFO19-style short message). */
+        /* The DAC has no 16 MS/s rate (zsdr measured: trigger bit 15 = 80
+         * MS/s, clear = 40 MS/s), so one 16380-word Bank-1 burst is 409.5 us
+         * = 12.8 chirp symbols — less than any full INFO19 frame (>= 26.25
+         * symbols = 3360 baseband samples = 33600 words at x10). One pass
+         * emits the largest clean prefix that fits (preamble + sync +
+         * downchirp); full-packet TX needs staged multi-bank fire
+         * (TODO(hardware-validation), sdr_phy_tx.h). */
         uint32_t need = lora_tx_sample_count(&lora_params, len);
-        if (need == 0 || 4 * need > SDR_CAPTURE_MAX) {
-            fun_printf("payload too long for one burst (needs %u samples, "
-                       "bank holds %u words / 4); send shorter text\n",
-                       (unsigned)need, (unsigned)SDR_CAPTURE_MAX);
+        if (need == 0 || need > FUNSDR_POOL_SAMPLES) {
+            fun_printf("payload too long to encode (frame %u samples > pool %u); send shorter text\n",
+                       (unsigned)need, (unsigned)FUNSDR_POOL_SAMPLES);
             return;
         }
         uint32_t n = 0;
@@ -340,31 +350,47 @@ static void cmd_lora(char **argv, int argc)
             fun_printf("lora encode: error %d\n", r);
             return;
         }
-        /* x4 interpolate into the capture bank as IQ10-packed DAC words,
-         * then one 16 MS/s burst (rateconv.h, sdr.h TX session). */
+        uint32_t pre_n = lora_tx_prefix_sample_count(&lora_params);
+        if (pre_n == 0 || pre_n > n) {
+            fun_printf("lora tx: prefix logic error (%u > %u)\n",
+                       (unsigned)pre_n, (unsigned)n);
+            return;
+        }
+        /* x10 interpolate the prefix into Bank 1 as IQ10-packed DAC words.
+         * Pack while the CPU owns the bank (the engine cannot see bank
+         * writes made while it owns it), then one 40 MS/s pass (rateconv.h,
+         * sdr_phy_tx.h). */
         volatile uint32_t *bank =
-            (volatile uint32_t *)(uintptr_t)SDR_BANK_ADDR;
-        uint32_t nw = rateconv_lora_tx16(pool_i, pool_q, n,
+            (volatile uint32_t *)(uintptr_t)SDR_PHY_BANK;
+        uint32_t nw = rateconv_lora_tx40(pool_i, pool_q, pre_n,
                                          (uint32_t *)bank,
-                                         SDR_CAPTURE_MAX);
+                                         SDR_PHY_TX_MAX_WORDS);
         if (nw == 0) {
             fun_printf("lora tx: interpolation produced no words\n");
             return;
         }
-        r = sdr_tx_prepare();
+        r = sdr_phy_tx_prepare();
         if (r != FUNSDR_OK) {
-            fun_printf("tx prepare: error %d\n", r);
+            fun_printf("tx prepare: error %d (%s)\n", r,
+                       r == FUNSDR_ENODEV
+                           ? "run 'phyinit <mhz>' first; RFPLL must be locked"
+                           : "TX session already open");
             return;
         }
-        r = sdr_tx_fire16(nw);
-        sdr_tx_finish();
+        r = sdr_phy_tx_fire(nw);
+        sdr_phy_tx_finish();
         if (r != FUNSDR_OK) {
             fun_printf("tx fire: error %d\n", r);
             return;
         }
-        fun_printf("TX %u bytes as %u samples -> %u DAC words @16 MS/s, "
-                   "%u MHz\n", (unsigned)len, (unsigned)n, (unsigned)nw,
-                   (unsigned)sdr_get_freq_mhz());
+        fun_printf("TX %u bytes @ %u MHz: full frame %u samples = %u words @40 MS/s "
+                   "exceeds the %u-word burst; emitted prefix %u samples -> %u words "
+                   "(%u us): preamble+sync+downchirp\n",
+                   (unsigned)len, (unsigned)sdr_phy_freq(),
+                   (unsigned)need, (unsigned)(need * 10u), /* x10 interp */
+                   (unsigned)SDR_PHY_TX_MAX_WORDS,
+                   (unsigned)pre_n, (unsigned)nw, (unsigned)(nw / 40u));
+        fun_printf("note: full-packet TX needs staged multi-bank fire (architecture.md §12b)\n");
         return;
     }
     if ((argv[1][0] == 'r' && argv[1][1] == 'x' && argv[1][2] == 0) ||

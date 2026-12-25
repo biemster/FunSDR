@@ -70,13 +70,15 @@ uint32_t rateconv_lora_decimate4(const int16_t *in_i, const int16_t *in_q,
     return written;
 }
 
-/* ---- LoRa TX: 4 MS/s -> 16 MS/s packed DAC words, x4 ----------------------
- * Zero-stuff x4, then 64-tap FIR (cutoff 2.1 MHz at 16 MS/s) to remove the
- * source-rate images. Input Q15 is scaled to IQ10 (>>6) per the sdr_tx word
- * contract (NoModem esp_sdr_tx_word packs the low 10 bits; callers pre-scale
- * — here the scaling happens before filtering so the FIR sees IQ10 range and
- * the packed output stays in range). */
-uint32_t rateconv_lora_tx16(const int16_t *in_i, const int16_t *in_q,
+/* ---- LoRa TX: 4 MS/s -> 40 MS/s packed DAC words, x10 ----------------------
+ * Zero-stuff x10, then 64-tap FIR (cutoff 2.1 MHz at 40 MS/s) to remove the
+ * source-rate images. The DAC has no 16 MS/s rate (zsdr measured: trigger
+ * bit 15 = 80 MS/s, clear = 40 MS/s), so 40 MS/s is the LoRa TX rate and
+ * x10 the interpolation factor. Input Q15 is scaled to IQ10 (>>6) per the
+ * sdr_tx word contract (NoModem esp_sdr_tx_word packs the low 10 bits; here
+ * the scaling happens before filtering so the FIR sees IQ10 range and the
+ * packed output stays in range). */
+uint32_t rateconv_lora_tx40(const int16_t *in_i, const int16_t *in_q,
                             uint32_t n, uint32_t *out_words,
                             uint32_t out_max)
 {
@@ -84,7 +86,7 @@ uint32_t rateconv_lora_tx16(const int16_t *in_i, const int16_t *in_q,
     const int32_t half = LORA_TX_TAPS / 2;
     uint32_t written = 0;
 
-    for (uint32_t w = 0; w < out_max && w < 4 * n; w++) {
+    for (uint32_t w = 0; w < out_max && w < LORA_TX_INTERP * n; w++) {
         /* Output word w covers zero-stuffed position w; the FIR window is
          * [w-half+1, w+half]; early/late edges see zero-padding. */
         const int32_t center = (int32_t)w;
