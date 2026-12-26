@@ -1,13 +1,17 @@
 /*
  * FunSDR — hardware-verified PHY bring-up + Bank-1 snapshot capture.
  *
- * Port of tools/funsdr-phy-probe.c (probe v2, commit d51157a): the sequence
- * that produced done=1 / 4096-of-4096 non-sentinel words on real silicon
- * (ESP32-S3 QFN56 rev v0.2). Deliberately independent of the legacy
- * sdr_radio.c/sdr_rx.c path (0x3fcd0000 bank + unverified ROM wrappers):
- * this module hardcodes the proven Bank-1 (0x3fcc0000, SRAM owner bit 1)
- * recipe and reuses only the bench-verified sdr_rfpll_program() from
- * sdr_tune.c for the LO. Opt-in and bench-safe — the boot path is untouched.
+ * Port of tools/funsdr-phy-probe.c (probe v3), verified on two ESP32-S3
+ * QFN56 rev v0.2 boards. Probe v3 repairs the RX-chain bring-up that left
+ * the dump engine writing sentinels (diffs=0): exact clock gating, CI2C
+ * reset + BBPLL bias-before-cal, the corrected RFPLL SDM word
+ * (x = 4000*mhz - 32*d), exact BBTOP/BIAS values, the 80-entry Wi-Fi RX
+ * gain LUT reached through g_phyFuns[0x2C/4], and a PBUS force-mode
+ * workaround for a ROM pbus_dbg bug. Like probe v2 it hardcodes the proven
+ * Bank-1 (0x3fcc0000, SRAM owner bit 1) recipe, but it now carries its own
+ * RFPLL tuning (sdr_phy_tune_rfpll) instead of sdr_tune.c's. Deliberately
+ * independent of the legacy sdr_radio.c/sdr_rx.c path; opt-in and bench-safe
+ * — the boot path is untouched.
  *
  * Usage: sdr_phy_init(mhz) once (console: `phyinit [mhz]`), then
  * sdr_phy_capture() any number of times (console: `capture [words] [gain]`).
@@ -29,10 +33,11 @@
 #define SDR_PHY_BANK_AC     (SDR_PHY_BANK + 0x4000u)
 #define SDR_PHY_BANK_WORDS  4096u
 
-/* RX gain index the verified bring-up forces (probe v2 STEP 5/6) and the
- * largest calibrated low-table index on S3 (ESPARGOS burst_gain.h). */
+/* RX gain index the verified bring-up forces, and the largest index of the
+ * 80-entry Wi-Fi RX gain LUT (probe v3, loaded through g_phyFuns[0x2C/4];
+ * max_idx caps at 79, matching phy_rx_gain.o). */
 #define SDR_PHY_INIT_GAIN   65u
-#define SDR_PHY_GAIN_MAX    82u
+#define SDR_PHY_GAIN_MAX    79u
 
 /* Default bring-up channel: Wi-Fi ch 1, the probe's verified frequency. */
 #define SDR_PHY_DEFAULT_MHZ 2412u

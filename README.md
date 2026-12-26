@@ -186,15 +186,18 @@ checkout** (already applied in this workspace):
 
 ```jsonc
 // ESP32fun/esp32fun/targets/profiles.json, "esp32s3" entry:
-"dram_length": 49152,        // was 20480  → DRAM 0x3FCE2700..0x3FCEE700
-"stack": 1070524160          // was 0x3FCE7700 → stack 0x3FCEE700..0x3FCF0700
+"dram_length": 57344,        // was 20480  → DRAM 0x3FCE2700..0x3FCF0700
+"stack": 1070532352          // was 0x3FCE7700 → stack 0x3FCF0700..0x3FCF2700
 ```
 
-Why this is safe: the ESP32-S3 carries 512 KB of SRAM; NoModem (hardware-
-verified) reserves `0x3fcb0000..0x3fce0000` as ordinary RAM for its dump
-banks, and ESP32fun itself already treats `0x3FCE2700`+ as plain RAM. The
-patch only shifts the 8 KB stack window 8 KB higher inside the same block.
-The 64 KB capture bank (`0x3fcd0000`) and the TX DAC banks (`0x3fcb0000/
+Why this is safe: the ESP32-S3 carries 512 KB of SRAM
+(`0x3FC80000..0x3FD00000`); NoModem (hardware-verified) reserves
+`0x3fcb0000..0x3fce0000` as ordinary RAM for its dump banks, and ESP32fun
+itself already treats `0x3FCE2700`+ as plain RAM. The patch grows DRAM to
+56 KB and slides the 8 KB stack window up to `0x3FCF0700..0x3FCF2700`, so
+the `.data`+`.bss`+stack tile (`0x3FCE2700..0x3FCF2700`, 64 KB) stays clear
+of the dump banks and ends ~55 KB below the `0x3FD00000` SRAM ceiling. The
+64 KB capture bank (`0x3fcd0000`) and the TX DAC banks (`0x3fcb0000/
 0x3fcc0000`, NoModem layout) stay **outside** every linker window — they are
 addressed by fixed pointer, never by the allocator.
 
